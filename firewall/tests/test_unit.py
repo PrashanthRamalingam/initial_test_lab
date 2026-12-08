@@ -15,7 +15,7 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from zonegate import feeds, model, services, vpn  # noqa: E402
-from zonegate.auth import Auth, hash_password, verify_password  # noqa: E402
+from zonegate.auth import Auth, hash_password, totp_code, totp_match, verify_password  # noqa: E402
 from zonegate.compiler import compile_ruleset  # noqa: E402
 from zonegate.engine import CommitError, DryRunBackend, Engine  # noqa: E402
 from zonegate.matcher import trace  # noqa: E402
@@ -376,13 +376,61 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(os.stat(os.path.join(d, "users.json")).st_mode & 0o777, 0o600)
         for _ in range(5):
             self.assertIsNone(auth.login("admin", "nope", "1.2.3.4")[0])
-        token, problem = auth.login("admin", first, "1.2.3.4")
+        token, problem, _ = auth.login("admin", first, "1.2.3.4")
         self.assertIsNone(token)
         self.assertIn("too many", problem)
-        token, _ = auth.login("admin", first, "5.6.7.8")
+        token = auth.login("admin", first, "5.6.7.8")[0]
         self.assertTrue(auth.session(token))
         auth.logout(token)
         self.assertIsNone(auth.session(token))
+
+    def test_totp_rfc6238_vector(self):
+        secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # base32 of "12345678901234567890"
+        self.assertEqual(totp_code(secret, 59 // 30), "287082")
+        self.assertEqual(totp_code(secret, 1111111109 // 30), "081804")
+        self.assertEqual(totp_match(secret, "287 082", now=59), 1)
+        self.assertEqual(totp_match(secret, "287082", now=89), 1, "one step of clock drift is tolerated")
+        self.assertIsNone(totp_match(secret, "287082", now=200))
+        self.assertIsNone(totp_match(secret, "abc", now=59))
+
+    def test_two_factor_login_and_replay(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        auth = Auth(d)
+        password = auth.ensure_admin()
+        token = auth.login("admin", password, "c")[0]
+        secret = auth.totp_begin(token)
+        self.assertIn("not right", auth.totp_enable(token, "000000") if totp_code(secret, int(time.time() // 30)) != "000000" else "not right")
+        step = int(time.time() // 30)
+        self.assertEqual(auth.totp_enable(token, totp_code(secret, step)), "")
+        self.assertEqual(auth.login("admin", password, "c"), (None, "enter the code from your authenticator app", True))
+        self.assertEqual(auth.login("admin", "wrong-password", "c", totp_code(secret, step + 1))[2], False,
+                         "a wrong password never reveals that a code is needed")
+        self.assertIsNone(auth.login("admin", password, "c", totp_code(secret, step))[0], "the enrolment code cannot be reused")
+        good = totp_code(secret, step + 1)
+        self.assertTrue(auth.login("admin", password, "c", good)[0])
+        self.assertIsNone(auth.login("admin", password, "c", good)[0], "a code works only once")
+        self.assertTrue(Auth(d).list()[0]["two_factor"], "two-factor survives a restart")
+
+    def test_account_rules(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        auth = Auth(d)
+        auth.ensure_admin()
+        self.assertIn("user name", auth.create("Bad Name", "long-enough-pw", "admin"))
+        self.assertIn("at least 10", auth.create("viewer", "short", "readonly"))
+        self.assertIn("role must be", auth.create("viewer", "long-enough-pw", "root"))
+        self.assertEqual(auth.create("viewer", "long-enough-pw", "readonly"), "")
+        self.assertIn("already exists", auth.create("viewer", "long-enough-pw", "readonly"))
+        self.assertIn("last administrator", auth.update("admin", role="readonly"))
+        self.assertIn("your own account", auth.delete("admin", "admin"))
+        self.assertIn("last administrator", auth.delete("admin", "viewer"))
+        token = auth.login("viewer", "long-enough-pw", "c")[0]
+        self.assertEqual(auth.session(token)["role"], "readonly")
+        self.assertEqual(auth.update("viewer", role="admin"), "")
+        self.assertIsNone(auth.session(token), "changing an account signs it out")
+        self.assertEqual(auth.delete("admin", "viewer"), "")
+        self.assertEqual([a["name"] for a in auth.list()], ["viewer"])
 
 
 class LogDecodeTests(unittest.TestCase):
@@ -464,6 +512,25 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertTrue(data["errors"])
         self.call("POST", "/api/revert", {}, cookie, csrf)
+
+    def test_read_only_account_cannot_change_anything(self):
+        cookie, csrf = self.login()
+        self.assertEqual(self.call("POST", "/api/admins", {"name": "viewer", "password": "viewer-password", "role": "readonly"},
+                                   cookie, csrf)[0], 200)
+        status, data, headers = self.call("POST", "/api/login", {"username": "viewer", "password": "viewer-password"})
+        self.assertEqual((status, data["role"]), (200, "readonly"))
+        vcookie, vcsrf = headers["Set-Cookie"].split(";")[0], data["csrf"]
+        self.assertEqual(self.call("GET", "/api/config", cookie=vcookie)[0], 200)
+        for method, path, body in (("PUT", "/api/config/candidate", sample()), ("POST", "/api/commit", {}),
+                                   ("POST", "/api/revert", {}), ("POST", "/api/vpn/users", {"name": "x"}),
+                                   ("POST", "/api/feeds/upload", {"kind": "domains", "name": "x", "text": "a.example"}),
+                                   ("POST", "/api/admins", {"name": "evil", "password": "evil-password", "role": "admin"}),
+                                   ("POST", "/api/admins/delete", {"name": "admin"})):
+            self.assertEqual(self.call(method, path, body, vcookie, vcsrf)[0], 403, path)
+        self.assertEqual(self.call("GET", "/api/admins", cookie=vcookie)[0], 403)
+        self.assertEqual(self.call("POST", "/api/test", {"from": "x", "to": "y"}, vcookie, vcsrf)[0], 400)  # allowed, bad input
+        self.assertEqual(self.call("POST", "/api/admins/delete", {"name": "viewer"}, cookie, csrf)[0], 200)
+        self.assertEqual(self.call("GET", "/api/config", cookie=vcookie)[0], 401, "a deleted account is signed out")
 
     def test_static_and_headers(self):
         with urllib.request.urlopen(self.base + "/", timeout=5) as res:

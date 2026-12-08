@@ -13,6 +13,8 @@
     <p class="muted">Sign in to manage this firewall.</p>
     <label>User name<input id="login-user" autocomplete="username" value="admin" required></label>
     <label>Password<input id="login-pass" type="password" autocomplete="current-password" required></label>
+    <label id="login-code-row" class="hidden">Code from your authenticator app
+      <input id="login-code" inputmode="numeric" autocomplete="one-time-code" maxlength="7"></label>
     <p id="login-error" class="error-text"></p>
     <button class="btn primary" type="submit">Sign in</button>
   </form>
@@ -23,6 +25,7 @@
     <button id="nav-toggle" class="btn ghost nav-toggle" aria-label="Menu">&#9776;</button>
     <div class="brand">ZoneGate <span id="host" class="muted"></span></div>
     <span id="mode-badge" class="badge warn hidden">Dry run</span>
+    <span id="role-badge" class="badge info hidden">Read-only</span>
     <div class="spacer"></div>
     <a id="pending" class="badge warn hidden" href="#commit">Uncommitted changes</a>
     <a class="btn primary" href="#commit">Commit</a>

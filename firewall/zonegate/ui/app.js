@@ -40,6 +40,7 @@ async function api(method, path, body) {
   if (!res.ok) {
     const err = new Error(data.error || ('Request failed (' + res.status + ')'));
     err.errors = data.errors || [];
+    err.data = data;
     throw err;
   }
   return data;
@@ -60,6 +61,8 @@ function showLogin() {
   $('#app').classList.add('hidden');
   $('#login').classList.remove('hidden');
   $('#login-pass').value = '';
+  $('#login-code').value = '';
+  $('#login-code-row').classList.add('hidden');
   $('#login-pass').focus();
 }
 
@@ -67,10 +70,14 @@ $('#login-form').addEventListener('submit', async ev => {
   ev.preventDefault();
   $('#login-error').textContent = '';
   try {
-    const r = await api('POST', 'login', { username: $('#login-user').value, password: $('#login-pass').value });
-    S.csrf = r.csrf; S.user = r.user;
+    const r = await api('POST', 'login', { username: $('#login-user').value.trim().toLowerCase(),
+      password: $('#login-pass').value, code: $('#login-code').value });
+    S.csrf = r.csrf; S.user = r.user; S.role = r.role;
     await start();
-  } catch (e) { $('#login-error').textContent = e.message; }
+  } catch (e) {
+    $('#login-error').textContent = e.message;
+    if (e.data && e.data.need_code) { $('#login-code-row').classList.remove('hidden'); $('#login-code').focus(); }
+  }
 });
 $('#logout').addEventListener('click', async () => { try { await api('POST', 'logout'); } catch (e) {} showLogin(); });
 $('#nav-toggle').addEventListener('click', () => $('#nav').classList.toggle('open'));
@@ -79,7 +86,7 @@ window.addEventListener('hashchange', route);
 async function boot() {
   try {
     const r = await api('GET', 'session');
-    S.csrf = r.csrf; S.user = r.user;
+    S.csrf = r.csrf; S.user = r.user; S.role = r.role;
     await start();
   } catch (e) { showLogin(); }
 }
@@ -106,6 +113,7 @@ async function refreshStatus() {
   S.status = await api('GET', 'status');
   $('#host').textContent = S.status.hostname;
   $('#mode-badge').classList.toggle('hidden', !S.status.dry_run);
+  $('#role-badge').classList.toggle('hidden', S.role !== 'readonly');
   $('#pending').classList.toggle('hidden', !S.status.pending);
   const banner = $('#banner');
   const left = S.status.provisional_seconds_left;
@@ -137,7 +145,10 @@ async function saveCand() {
     const r = await api('PUT', 'config/candidate', S.cand);
     S.cand = r.config;
     await refreshStatus();
-  } catch (e) { fail(e); }
+  } catch (e) {
+    fail(e);
+    try { await reloadConfigs(); } catch (e2) { /* signed out */ }  // drop the edit the server refused
+  }
   route();
 }
 
@@ -823,6 +834,64 @@ pages.settings = async main => {
   };
   let ruleset = '';
   try { ruleset = (await api('GET', 'ruleset')).text; } catch (e) {}
+
+  // Two-factor sign-in for the signed-in account.
+  let account = { two_factor: false };
+  try { account = await api('GET', 'account'); } catch (e) {}
+  const twoFactor = h('div', { class: 'card' }, h('h2', {}, 'Two-factor sign-in ', onOff(account.two_factor)));
+  if (account.two_factor) {
+    const pw = h('input', { type: 'password', autocomplete: 'current-password' });
+    twoFactor.append(h('p', { class: 'muted' }, 'Signing in needs your password and a code from your authenticator app.'),
+      h('form', { class: 'row', onsubmit: async ev => { ev.preventDefault();
+        try { await api('POST', 'account/two-factor/disable', { password: pw.value }); toast('Two-factor sign-in turned off'); route(); } catch (e) { fail(e); } } },
+        h('label', {}, 'Password to turn it off', pw), h('button', { class: 'btn danger', type: 'submit' }, 'Turn off')));
+  } else {
+    twoFactor.append(h('p', { class: 'muted' }, 'Protect this account with a second step: a six-digit code from an authenticator app on your phone.'),
+      h('button', { class: 'btn', onclick: async () => {
+        try {
+          const r = await api('POST', 'account/two-factor/begin');
+          const code = h('input', { inputmode: 'numeric', maxlength: 7, placeholder: '123456' });
+          twoFactor.replaceChildren(h('h2', {}, 'Set up two-factor sign-in'),
+            h('p', {}, '1. Scan this with an authenticator app (or type the key in by hand).'),
+            r.qr ? h('img', { class: 'qr', alt: 'QR code for the authenticator app', src: 'data:image/svg+xml;base64,' + btoa(r.qr) }) : null,
+            h('p', { class: 'mono' }, 'Key: ' + r.secret),
+            h('form', { class: 'row', onsubmit: async ev => { ev.preventDefault();
+              try { await api('POST', 'account/two-factor/enable', { code: code.value }); toast('Two-factor sign-in is on'); route(); } catch (e) { fail(e); } } },
+              h('label', {}, '2. Enter the code the app shows', code), h('button', { class: 'btn primary', type: 'submit' }, 'Turn on')));
+        } catch (e) { fail(e); } } }, 'Set up'));
+  }
+
+  // Other administrator accounts (administrators only).
+  let adminsCard = null;
+  if (S.role === 'admin') {
+    let admins = [];
+    try { admins = (await api('GET', 'admins')).admins; } catch (e) {}
+    const send = async (path, body, done) => { try { await api('POST', path, body); toast(done); route(); } catch (e) { fail(e); } };
+    const roles = [{ value: 'admin', label: 'Administrator (full control)' }, { value: 'readonly', label: 'Read-only (can look, cannot change)' }];
+    const accountForm = a => {
+      const dlg = $('#dialog');
+      const name = h('input', { value: a ? a.name : '', disabled: !!a, placeholder: 'e.g. priya' });
+      const role = h('select', {}, roles.map(r => h('option', { value: r.value, selected: a && a.role === r.value }, r.label)));
+      const pw = h('input', { type: 'password', autocomplete: 'new-password', placeholder: a ? 'leave empty to keep the current one' : '10+ characters' });
+      const reset = h('input', { type: 'checkbox' });
+      const form = h('form', { method: 'dialog' }, h('h2', {}, a ? 'Edit account ' + a.name : 'New account'),
+        h('div', { class: 'form-grid' }, h('label', {}, 'User name', name), h('label', {}, 'Role', role),
+          h('label', { class: 'wide' }, a ? 'New password' : 'Password', pw),
+          a && a.two_factor ? h('label', { class: 'check wide' }, reset, 'Remove their two-factor set-up (lost phone)') : null),
+        h('div', { class: 'dialog-foot' }, h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, 'Cancel'),
+          h('button', { class: 'btn primary', type: 'submit' }, 'Save')));
+      form.addEventListener('submit', ev => { ev.preventDefault(); dlg.close();
+        if (a) send('admins/update', { name: a.name, role: role.value, password: pw.value, reset_two_factor: reset.checked }, 'Account updated');
+        else send('admins', { name: name.value, role: role.value, password: pw.value }, 'Account created'); });
+      dlg.replaceChildren(form); dlg.showModal();
+    };
+    adminsCard = h('div', { class: 'card' }, h('h2', {}, 'Accounts'),
+      table(['User', 'Role', 'Two-factor', ''], admins.map(a => h('tr', {}, h('td', {}, h('b', {}, a.name), a.name === S.user ? ' (you)' : ''),
+        h('td', {}, a.role === 'admin' ? 'Administrator' : 'Read-only'), h('td', {}, onOff(a.two_factor)),
+        rowActions(sbtn('Edit', () => accountForm(a)),
+          a.name === S.user ? null : sbtn('Delete', () => { if (confirm('Delete the account "' + a.name + '"?')) send('admins/delete', { name: a.name }, 'Account deleted'); }, 'danger'))))),
+      h('p', {}), h('button', { class: 'btn', onclick: () => accountForm(null) }, 'Add account'));
+  }
   main.append(
     pageHead('Settings', 'Device identity, management access and backups.'),
     h('div', { class: 'card' }, h('h2', {}, 'Device and management access'),
@@ -833,6 +902,7 @@ pages.settings = async main => {
     h('form', { class: 'card', onsubmit: changePw }, h('h2', {}, 'Change password (' + S.user + ')'),
       h('div', { class: 'form-grid' }, h('label', {}, 'Current password', oldPw), h('label', {}, 'New password (10+ characters)', newPw)),
       h('p', {}), h('button', { class: 'btn', type: 'submit' }, 'Change password')),
+    twoFactor, adminsCard,
     h('div', { class: 'card' }, h('h2', {}, 'Backup and restore'),
       h('div', { class: 'row' }, h('button', { class: 'btn', onclick: exportCfg }, 'Download running configuration'),
         h('label', {}, 'Import a configuration into the candidate', file))),

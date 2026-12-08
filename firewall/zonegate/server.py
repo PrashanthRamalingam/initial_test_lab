@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, model
-from .auth import password_problem
+from .auth import password_problem, totp_uri
 from .engine import CommitError
 from .matcher import trace
 from . import vpn as vpnlib
@@ -182,15 +182,17 @@ def make_handler(engine, auth, traffic, secure):
 
             if key == ("POST", "login"):
                 data = self._body()
-                token, problem = auth.login(
-                    str(data.get("username", "")), str(data.get("password", "")), self.client_address[0]
+                token, problem, need_code = auth.login(
+                    str(data.get("username", "")), str(data.get("password", "")), self.client_address[0],
+                    str(data.get("code", "")),
                 )
                 if not token:
-                    engine.audit(str(data.get("username", ""))[:40], "login-failed", self.client_address[0])
-                    raise ApiError(401, problem)
+                    if not (need_code and not str(data.get("code", "")).strip()):
+                        engine.audit(str(data.get("username", ""))[:40], "login-failed", self.client_address[0])
+                    raise ApiError(401, problem, {"need_code": need_code})
                 sess = auth.session(token)
                 engine.audit(sess["user"], "login", self.client_address[0])
-                self._json(200, {"user": sess["user"], "csrf": sess["csrf"]},
+                self._json(200, {"user": sess["user"], "role": sess["role"], "csrf": sess["csrf"]},
                            {"Set-Cookie": self._cookie(token, 8 * 3600)})
                 return None
             if key == ("POST", "logout"):
@@ -200,9 +202,53 @@ def make_handler(engine, auth, traffic, secure):
 
             sess = self._session(write=method != "GET")
             user = sess["user"]
+            is_admin = sess["role"] == "admin"
+            own_account = ("password", "account/two-factor/begin", "account/two-factor/enable",
+                           "account/two-factor/disable", "test")
+            if method != "GET" and not is_admin and route not in own_account:
+                raise ApiError(403, "your account is read-only")
 
             if key == ("GET", "session"):
-                return {"user": user, "csrf": sess["csrf"], "version": __version__}
+                return {"user": user, "role": sess["role"], "csrf": sess["csrf"], "version": __version__}
+            if key == ("GET", "account"):
+                return {"user": user, "role": sess["role"],
+                        "two_factor": any(a["name"] == user and a["two_factor"] for a in auth.list())}
+            if key == ("POST", "account/two-factor/begin"):
+                secret = auth.totp_begin(self._token())
+                uri = totp_uri(user, secret, engine.running["system"]["hostname"])
+                return {"secret": secret, "uri": uri, "qr": vpnlib.qr_svg(uri)}
+            if key == ("POST", "account/two-factor/enable"):
+                problem = auth.totp_enable(self._token(), self._body().get("code", ""))
+                if problem:
+                    raise ApiError(400, problem)
+                engine.audit(user, "two-factor-enabled")
+                return {"ok": True}
+            if key == ("POST", "account/two-factor/disable"):
+                if not auth.check(user, str(self._body().get("password", ""))):
+                    raise ApiError(400, "password is wrong")
+                auth.totp_disable(user)
+                engine.audit(user, "two-factor-disabled")
+                return {"ok": True}
+            if route.startswith("admins"):
+                if not is_admin:
+                    raise ApiError(403, "only administrators can manage accounts")
+                if key == ("GET", "admins"):
+                    return {"admins": auth.list()}
+                data = self._body()
+                name = str(data.get("name", "")).strip().lower()
+                if key == ("POST", "admins"):
+                    problem = auth.create(name, str(data.get("password", "")), str(data.get("role", "readonly")))
+                elif key == ("POST", "admins/update"):
+                    problem = auth.update(name, data.get("role") or None, str(data.get("password") or "") or None,
+                                          bool(data.get("reset_two_factor")))
+                elif key == ("POST", "admins/delete"):
+                    problem = auth.delete(name, user)
+                else:
+                    raise ApiError(404, "no such API call")
+                if problem:
+                    raise ApiError(400, problem)
+                engine.audit(user, route.replace("/", "-"), name)
+                return {"ok": True}
             if key == ("GET", "status"):
                 status = engine.status()
                 status["traffic_log"] = {"active": traffic.active, "error": traffic.error}
