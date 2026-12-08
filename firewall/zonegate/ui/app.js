@@ -22,6 +22,12 @@ function h(tag, attrs, ...kids) {
   return el;
 }
 
+// Replace an element's children. Unlike the browser's own replaceChildren,
+// this skips null and false instead of printing them as text.
+function fill(el, ...kids) {
+  el.replaceChildren(...kids.flat(Infinity).filter(k => k != null && k !== false));
+}
+
 async function api(method, path, body) {
   const opts = { method, headers: { 'X-ZG-CSRF': S.csrf }, credentials: 'same-origin' };
   if (body !== undefined) {
@@ -127,7 +133,7 @@ async function refreshStatus() {
   $('#pending').classList.toggle('hidden', !S.status.pending);
   const banner = $('#banner');
   const left = S.status.provisional_seconds_left;
-  banner.replaceChildren();
+  fill(banner);
   if (left != null) {
     banner.className = 'banner';
     banner.append(
@@ -197,7 +203,7 @@ function tokenField(values, options, placeholder) {
   const box = h('div', { class: 'tokens' }, row,
     h('datalist', { id: listId }, options.map(o => h('option', { value: o }))));
   const draw = () => {
-    row.replaceChildren(
+    fill(row, 
       ...state.map((v, i) => h('span', { class: 'chip' }, v,
         h('button', { type: 'button', 'aria-label': 'Remove ' + v, onclick: () => { state.splice(i, 1); draw(); } }, '×'))),
       input);
@@ -263,7 +269,7 @@ function openForm(title, fields, values, onSave) {
     dlg.close();
     saveCand();
   });
-  dlg.replaceChildren(form);
+  fill(dlg, form);
   dlg.showModal();
 }
 
@@ -786,7 +792,7 @@ pages.vpn = async main => {
       await reloadConfigs(); await refreshStatus(); route();
       const dlg = $('#dialog');
       const save = () => h('a', { href: URL.createObjectURL(new Blob([r.profile], { type: 'text/plain' })), download: r.name + '.conf' }).click();
-      dlg.replaceChildren(h('form', { method: 'dialog' }, h('h2', {}, 'VPN profile for ' + r.name),
+      fill(dlg, h('form', { method: 'dialog' }, h('h2', {}, 'VPN profile for ' + r.name),
         h('p', {}, 'Scan this with the WireGuard app on a phone, or download the file for a computer. ',
           h('b', {}, 'It is shown only once'), ' and the user can connect after you apply changes.'),
         r.qr ? h('img', { class: 'qr', alt: 'QR code of the VPN profile', src: 'data:image/svg+xml;base64,' + btoa(r.qr) })
@@ -841,11 +847,11 @@ pages.test = main => {
     ev.preventDefault();
     try {
       const r = await api('POST', 'test', Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value])));
-      out.replaceChildren(h('div', { class: 'card' },
+      fill(out, h('div', { class: 'card' },
         h('h2', {}, 'Result: ', actionBadge(r.verdict), ' by ', h('b', {}, r.rule)),
         h('ol', { class: 'steps' }, r.steps.map(s => h('li', {}, s))),
         r.notes.length ? h('ul', { class: 'issues' }, r.notes.map(n => h('li', { class: 'wrn' }, n))) : null));
-    } catch (e) { out.replaceChildren(h('div', { class: 'card' }, h('p', { class: 'error-text' }, e.message), issues(e.errors))); }
+    } catch (e) { fill(out, h('div', { class: 'card' }, h('p', { class: 'error-text' }, e.message), issues(e.errors))); }
   };
   const lab = (t, el) => h('label', {}, t, el);
   main.append(
@@ -860,12 +866,14 @@ pages.test = main => {
 
 pages.logs = main => {
   const q = h('input', { placeholder: 'Filter: rule name, address, port, action...' });
-  const body = h('div', {});
+  const body = h('div', { class: 'nowrap' });
+  let shown = false;   // the page is attached to the document only after this function returns
   const draw = async () => {
-    if (!document.body.contains(body)) return;
+    if (document.body.contains(body)) shown = true;
+    else if (shown) return;   // the user moved to another page: stop refreshing
     try {
       const r = await api('GET', 'logs?limit=300&q=' + encodeURIComponent(q.value));
-      body.replaceChildren(
+      fill(body, 
         r.error ? h('p', { class: 'error-text' }, r.error) : null,
         table(['Time', 'Action', 'Rule', 'Protocol', 'Source', 'User', 'Destination', 'In', 'Out'], r.records.map(x => h('tr', {},
           h('td', { class: 'mono' }, new Date(x.time * 1000).toLocaleTimeString()),
@@ -875,7 +883,7 @@ pages.logs = main => {
           h('td', { class: 'mono' }, x.in), h('td', { class: 'mono' }, x.out))),
         'No log entries yet. Rules with logging enabled record each new connection here.'));
     } catch (e) { /* keep the last view */ }
-    setTimeout(draw, 3000);
+    clearTimeout(draw.t); draw.t = setTimeout(draw, 3000);
   };
   q.addEventListener('input', () => { clearTimeout(q.t); q.t = setTimeout(draw, 300); });
   main.append(pageHead('Traffic log', 'One entry per new connection that matched a logging rule. Refreshes automatically.'),
@@ -1200,7 +1208,7 @@ pages.settings = async main => {
         try {
           const r = await api('POST', 'account/two-factor/begin');
           const code = h('input', { inputmode: 'numeric', maxlength: 7, placeholder: '123456' });
-          twoFactor.replaceChildren(h('h2', {}, 'Set up two-factor sign-in'),
+          fill(twoFactor, h('h2', {}, 'Set up two-factor sign-in'),
             h('p', {}, '1. Scan this with an authenticator app (or type the key in by hand).'),
             r.qr ? h('img', { class: 'qr', alt: 'QR code for the authenticator app', src: 'data:image/svg+xml;base64,' + btoa(r.qr) }) : null,
             h('p', { class: 'mono' }, 'Key: ' + r.secret),
@@ -1232,7 +1240,7 @@ pages.settings = async main => {
       form.addEventListener('submit', ev => { ev.preventDefault(); dlg.close();
         if (a) send('admins/update', { name: a.name, role: role.value, password: pw.value, reset_two_factor: reset.checked }, 'Account updated');
         else send('admins', { name: name.value, role: role.value, password: pw.value }, 'Account created'); });
-      dlg.replaceChildren(form); dlg.showModal();
+      fill(dlg, form); dlg.showModal();
     };
     adminsCard = h('div', { class: 'card' }, h('h2', {}, 'Accounts'),
       table(['User', 'Role', 'Two-factor', ''], admins.map(a => h('tr', {}, h('td', {}, h('b', {}, a.name), a.name === S.user ? ' (you)' : ''),
