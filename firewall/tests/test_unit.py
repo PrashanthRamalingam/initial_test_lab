@@ -18,6 +18,8 @@ from zonegate import feeds, model, services, vpn  # noqa: E402
 from zonegate.auth import Auth, hash_password, totp_code, totp_match, verify_password  # noqa: E402
 from zonegate.compiler import compile_ruleset  # noqa: E402
 from zonegate.engine import CommitError, DryRunBackend, Engine  # noqa: E402
+from zonegate.health import system_health  # noqa: E402
+from zonegate.identity import Identity  # noqa: E402
 from zonegate.matcher import trace  # noqa: E402
 from zonegate.nflog import TrafficLog, decode_packet, A_PAYLOAD, A_PREFIX  # noqa: E402
 from zonegate.server import build_server  # noqa: E402
@@ -141,6 +143,172 @@ class CompilerTests(unittest.TestCase):
         text, _ = compile_ruleset(cfg, 8443)
         proc = subprocess.run(["unshare", "-n", "nft", "-c", "-f", "-"], input=text, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+def rich():
+    """The sample configuration plus schedules, applications, users and protection."""
+    cfg = sample()
+    cfg["dns"].update(enabled=True, zones=["inside"])
+    cfg["schedules"] = [{"name": "work", "days": ["mon", "tue", "wed", "thu", "fri"], "start": "08:00", "end": "18:00"},
+                        {"name": "night", "days": [], "start": "22:00", "end": "06:00"}]
+    cfg["applications"] = [{"name": "video", "domains": ["Video.Example.", "cdn.example"]}]
+    cfg["users"] = [{"name": "Asha", "groups": ["staff"], "addresses": ["10.1.0.10"]},
+                    {"name": "bo", "groups": ["staff", "it"]}, {"name": "gone", "groups": ["it"], "enabled": False,
+                                                                 "addresses": ["10.1.0.66"]}]
+    cfg["vpn"].update(enabled=True, peers=[{"name": "bo", "public_key": "A" * 43 + "=", "address": "10.99.0.2"}])
+    cfg["identity"] = {"portal": {"enabled": True, "zones": ["inside"], "hours": 8}}
+    cfg["system"]["protection"] = {"flood": {"enabled": True, "zones": ["outside"], "new_per_second": 50}}
+    cfg["security_rules"] = [
+        {"name": "staff-web", "from": ["inside"], "to": ["outside"], "users": ["staff"], "service": ["https"],
+         "schedule": "work", "action": "allow"},
+        {"name": "no-video", "from": ["inside"], "to": ["outside"], "applications": ["video"], "action": "deny",
+         "expires": "2099-01-01"},
+        {"name": "it-night", "from": ["inside"], "to": ["outside"], "users": ["asha", "it"], "schedule": "night",
+         "action": "allow"},
+    ] + cfg["security_rules"]
+    return model.normalize(cfg)
+
+
+class LibraryTests(unittest.TestCase):
+    def test_rich_config_is_valid_and_loads(self):
+        cfg = rich()
+        errors, warnings = model.validate(cfg)
+        self.assertEqual(errors, [])
+        self.assertNotIn("shadowed", json.dumps(warnings), "a rule narrowed by user, app or time shadows nothing")
+        carry = {model.set_name("u", "staff"): [("10.1.0.77", 3600)], model.set_name("a", "video"): [("198.51.100.9", 60)]}
+        text, _ = compile_ruleset(cfg, 8443, None, carry, 8444)
+        staff, it, video = model.set_name("u", "staff"), model.set_name("u", "it"), model.set_name("a", "video")
+        for expected in (
+            'meta day { "Monday", "Tuesday", "Wednesday", "Thursday", "Friday" } meta hour "08:00"-"18:00" ip saddr @%s tcp dport { 443 }' % staff,
+            'meta time < "2099-01-01 00:00:00" ip daddr @%s' % video,
+            'meta hour != "06:00"-"22:00" ip saddr @%s' % it,
+            "elements = { 10.1.0.10, 10.99.0.2, 10.1.0.77 timeout 3600s }",
+            "elements = { 198.51.100.9 timeout 60s }",
+            'fib saddr . iif oif missing counter drop comment "sys:anti-spoof"',
+            'ip saddr 0.0.0.0 udp dport 67 accept',
+            'iifname { "out0" } ct state new add @zg_flood { ip saddr limit rate over 50/second burst 100 packets }',
+            'iifname { "in0" } tcp dport 8444 counter accept comment "sys:sign-in"',
+        ):
+            self.assertIn(expected, text)
+        self.assertNotIn("10.1.0.66", text, "a disabled user's address is not in any set")
+        if shutil.which("nft") and shutil.which("unshare") and os.geteuid() == 0:
+            proc = subprocess.run(["unshare", "-n", "nft", "-c", "-f", "-"], input=text, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        plain = sample()
+        plain["system"]["protection"]["anti_spoof"] = False
+        text = compile_ruleset(plain, 8443)[0]
+        for absent in ("fib saddr", "zg_flood", "sys:sign-in", " set u_", " set a_"):
+            self.assertNotIn(absent, text)
+
+    def test_people_and_sets(self):
+        cfg = rich()
+        self.assertEqual(model.principals(cfg), {"asha": ["10.1.0.10"], "bo": ["10.99.0.2"], "gone": [],
+                                                 "staff": ["10.1.0.10", "10.99.0.2"], "it": ["10.99.0.2"]})
+        self.assertEqual(model.user_principals(cfg, "bo"), ["bo", "staff", "it"])
+        self.assertEqual(model.user_principals(cfg, "gone"), [])
+        self.assertEqual(model.app_domains(cfg, ["video"]), ["cdn.example", "video.example"])
+        self.assertRegex(model.set_name("u", "any name.with-odd chars"), r"^u_[0-9a-f]{12}$")
+
+    def test_rejects_bad_library_entries(self):
+        def errors(change):
+            cfg = rich()
+            change(cfg)
+            return json.dumps(model.validate(model.normalize(cfg))[0])
+
+        self.assertIn("days must be", errors(lambda c: c["schedules"][0].update(days=["funday"])))
+        self.assertIn("times such as", errors(lambda c: c["schedules"][0].update(start="8am")))
+        self.assertIn("must differ", errors(lambda c: c["schedules"][0].update(end="08:00")))
+        self.assertIn("unknown schedule", errors(lambda c: c["security_rules"][0].update(schedule="nope")))
+        self.assertIn("expiry must be", errors(lambda c: c["security_rules"][1].update(expires="2030-02-31")))
+        self.assertIn("invalid domain", errors(lambda c: c["applications"][0].update(domains=["bad domain"])))
+        self.assertIn("at least one domain", errors(lambda c: c["applications"][0].update(domains=[])))
+        self.assertIn("unknown application", errors(lambda c: c["security_rules"][1].update(applications=["x"])))
+        self.assertIn("unknown application", errors(lambda c: c["dns"]["filter"].update(block_apps=["x"])))
+        self.assertIn("need the firewall's DNS", errors(lambda c: c["dns"].update(enabled=False)))
+        self.assertIn("unknown user or group", errors(lambda c: c["security_rules"][0].update(users=["nobody"])))
+        self.assertIn("not a single IPv4", errors(lambda c: c["users"][0].update(addresses=["10.0.0.0/8"])))
+        self.assertIn("a group has the same name", errors(lambda c: c["users"][1].update(groups=["asha"])))
+        self.assertIn("duplicate name", errors(lambda c: c["users"].append({"name": "bo"})))
+        self.assertIn("unknown zone", errors(lambda c: c["identity"]["portal"].update(zones=["mars"])))
+        self.assertIn("between 1 and 100000", errors(lambda c: c["system"]["protection"]["flood"].update(new_per_second=0)))
+        cfg = rich()
+        cfg["security_rules"][1]["expires"] = "2020-01-01"
+        self.assertIn("expired on 2020-01-01", json.dumps(model.validate(cfg)[1]))
+
+    def test_applications_reach_the_dns_service(self):
+        cfg = rich()
+        main, _ = services.render_dnsmasq(cfg, None, "/tmp/x", "/tmp/x/b.conf")
+        self.assertIn("nftset=/cdn.example/video.example/4#inet#zonegate#%s" % model.set_name("a", "video"), main)
+        cfg["dns"]["filter"].update(enabled=True, block_apps=["video"], allow=["cdn.example"])
+        self.assertEqual(feeds.blocked_domains(cfg, None), ["video.example"])
+
+    def test_rule_tester_understands_users_and_applications(self):
+        cfg = rich()
+        ask = lambda **kw: trace(cfg, dict({"from": "inside", "to": "outside", "source": "10.1.0.200",
+                                            "destination": "198.51.100.5", "protocol": "tcp", "port": 443}, **kw))
+        self.assertEqual(ask(source="10.1.0.10")["rule"], "staff-web", "a fixed address identifies the user")
+        self.assertEqual(ask(user="bo")["rule"], "staff-web")
+        self.assertIn("schedule 'work'", " ".join(ask(user="bo")["steps"]))
+        self.assertEqual(ask(source="10.1.0.9")["rule"], "web-out", "an unknown device skips the user rules")
+        self.assertEqual(ask(application="video")["rule"], "no-video")
+        self.assertEqual(ask(user="bo", port=22)["rule"], "it-night")
+        with self.assertRaises(model.ConfigError):
+            ask(user="nobody")
+
+    def test_sign_in(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        added, removed = [], []
+        ident = Identity(folder, lambda *a: added.append(a), lambda *a: removed.append(a))
+        cfg = rich()
+        self.assertIn("no such user", ident.set_password(cfg, "nobody", "long enough password"))
+        self.assertTrue(ident.set_password(cfg, "bo", "short"))
+        self.assertEqual(ident.set_password(cfg, "bo", "long enough password"), "")
+        self.assertEqual(ident.set_password(cfg, "gone", "long enough password"), "")
+        self.assertTrue(ident.login(cfg, "bo", "wrong", "10.1.0.30"))
+        self.assertTrue(ident.login(cfg, "gone", "long enough password", "10.1.0.30"), "disabled users cannot sign in")
+        self.assertEqual(ident.login(cfg, " BO ", "long enough password", "10.1.0.30"), "")
+        self.assertEqual({a[0] for a in added}, {model.set_name("u", n) for n in ("bo", "staff", "it")})
+        self.assertEqual({a[1:] for a in added}, {("10.1.0.30", 8 * 3600)})
+        self.assertEqual(ident.who(cfg, "10.1.0.30"), "bo")
+        self.assertEqual(ident.who(cfg, "10.1.0.10"), "asha")
+        self.assertEqual(ident.who(cfg, "10.99.0.2"), "bo")
+        self.assertEqual(ident.who(cfg, "10.1.0.31"), "")
+        carry = ident.carry(cfg)
+        self.assertEqual(set(carry), {model.set_name("u", n) for n in ("bo", "staff", "it")})
+        again = Identity(folder)
+        self.assertEqual([s["user"] for s in again.sessions(cfg)], ["bo"], "sign-ins survive a restart")
+        self.assertTrue(ident.logout(cfg, "10.1.0.30"))
+        self.assertEqual(len(removed), 3)
+        self.assertEqual(ident.sessions(cfg), [])
+        # Sign-in stops working when the page is switched off, and wrong guesses lock the address.
+        off = rich()
+        off["identity"]["portal"]["enabled"] = False
+        self.assertTrue(ident.login(off, "bo", "long enough password", "10.1.0.30"))
+        for _ in range(5):
+            ident.login(cfg, "bo", "guess", "10.1.0.40")
+        self.assertIn("Too many", ident.login(cfg, "bo", "long enough password", "10.1.0.40"))
+        self.assertEqual(ident.login(cfg, "bo", "long enough password", "10.1.0.41"), "")
+        with open(os.path.join(folder, "portal-users.json")) as fh:
+            self.assertNotIn("long enough password", fh.read())
+
+    def test_insights_and_health(self):
+        log = TrafficLog(73)
+        log.enrich = lambda r: r.update(user="asha") if r["src"] == "10.1.0.10" else None
+        for src, action, port in (("10.1.0.10", "allow", 443), ("10.1.0.10", "allow", 443), ("203.0.113.9", "deny", 22)):
+            log.add({"time": 1.0, "rule": "r-" + action, "action": action, "src": src, "dst": "198.51.100.1",
+                     "proto": "tcp", "dport": port})
+        s = log.summary()
+        self.assertEqual((s["total"], s["allowed"], s["blocked"]), (3, 2, 1))
+        self.assertEqual(s["sources"][0], {"name": "10.1.0.10", "count": 2})
+        self.assertEqual(s["blocked_sources"], [{"name": "203.0.113.9", "count": 1}])
+        self.assertEqual(s["services"][0], {"name": "tcp/443", "count": 2})
+        self.assertEqual(s["users"], [{"name": "asha", "count": 2}])
+        health = system_health(sample(), tempfile.gettempdir())
+        self.assertGreater(health["memory_total"], 0)
+        self.assertGreater(health["disk_total"], 0)
+        self.assertEqual({i["name"]: i["state"] for i in health["interfaces"]},
+                         {"in0": "missing", "out0": "missing", "dmz0": "missing"})
 
 
 class ServicesTests(unittest.TestCase):
@@ -461,10 +629,12 @@ class ApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp()
-        cls.engine = Engine(cls.dir, DryRunBackend())
+        cls.engine = Engine(cls.dir, DryRunBackend(), identity=Identity(cls.dir))
         cls.auth = Auth(cls.dir)
         cls.password = cls.auth.ensure_admin()
-        cls.httpd = build_server(cls.engine, cls.auth, TrafficLog(73), "127.0.0.1", 0)
+        from zonegate.updater import Updater
+        cls.httpd = build_server(cls.engine, cls.auth, TrafficLog(73), "127.0.0.1", 0,
+                                 updater=Updater(cls.dir, cls.dir))
         cls.base = "http://127.0.0.1:%d" % cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
 
@@ -506,6 +676,19 @@ class ApiTests(unittest.TestCase):
         status, data, _ = self.call("GET", "/api/feeds/catalog", cookie=cookie)
         self.assertEqual(status, 200)
         self.assertTrue(any(c["name"] == "feodo-tracker" for c in data["catalog"]))
+
+    def test_read_only_information_routes(self):
+        cookie, _ = self.login()
+        for path, key in (("/api/insights", "total"), ("/api/health", "memory_total"), ("/api/apps/catalog", "catalog"),
+                          ("/api/users/status", "users"), ("/api/update", "version")):
+            status, data, _ = self.call("GET", path, cookie=cookie)
+            self.assertEqual(status, 200, path)
+            self.assertIn(key, data)
+        names = [a["name"] for a in self.call("GET", "/api/apps/catalog", cookie=cookie)[1]["catalog"]]
+        self.assertEqual(len(names), len(set(names)))
+        cfg = sample()
+        cfg["applications"] = self.call("GET", "/api/apps/catalog", cookie=cookie)[1]["catalog"]
+        self.assertEqual(model.validate(model.normalize(cfg))[0], [], "every catalogue application is usable")
 
     def test_csrf_required_for_writes(self):
         cookie, csrf = self.login()

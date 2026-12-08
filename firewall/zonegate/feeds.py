@@ -183,7 +183,7 @@ def blocked_domains(cfg, store):
     flt = cfg["dns"]["filter"]
     if not (cfg["dns"]["enabled"] and flt["enabled"]):
         return []
-    names = set(flt["block"])
+    names = set(flt["block"]) | set(model.app_domains(cfg, flt["block_apps"]))
     if store is not None:
         for feed in flt["feeds"]:
             if feed["enabled"]:

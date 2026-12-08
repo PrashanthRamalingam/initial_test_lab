@@ -355,6 +355,42 @@ def make_handler(engine, auth, traffic, secure, updater=None):
                 return {"name": name, "address": address, "profile": profile, "qr": vpnlib.qr_svg(profile)}
             if key == ("GET", "dhcp/leases"):
                 return {"leases": engine.services.leases()}
+            if key == ("GET", "insights"):
+                return traffic.summary()
+            if key == ("GET", "health"):
+                from .health import system_health
+                return system_health(engine.running, engine.data_dir)
+            if key == ("GET", "apps/catalog"):
+                from .apps import CATALOG as APP_CATALOG
+                return {"catalog": APP_CATALOG}
+            if route.startswith("users/"):
+                identity = engine.identity
+                if identity is None:
+                    raise ApiError(400, "user sign-in is not available in this mode")
+                cfg = engine.running
+                if key == ("GET", "users/status"):
+                    sessions = identity.sessions(cfg)
+                    return {
+                        "portal_port": engine.portal_port,
+                        "users": [{
+                            "name": u["name"],
+                            "has_password": identity.has_password(u["name"]),
+                            "signed_in": [s for s in sessions if s["user"] == u["name"]],
+                        } for u in cfg["users"]],
+                    }
+                data = self._body()
+                if key == ("POST", "users/password"):
+                    name = str(data.get("name", "")).strip().lower()
+                    problem = identity.set_password(cfg, name, str(data.get("password", "")))
+                    if problem:
+                        raise ApiError(400, problem)
+                    engine.audit(user, "user-password-set", name)
+                    return {"ok": True}
+                if key == ("POST", "users/sign-out"):
+                    identity.logout(cfg, str(data.get("ip", "")))
+                    engine.audit(user, "user-signed-out", str(data.get("ip", ""))[:40])
+                    return {"ok": True}
+                raise ApiError(404, "no such API call")
             if key == ("GET", "feeds"):
                 store = engine.store
                 return {

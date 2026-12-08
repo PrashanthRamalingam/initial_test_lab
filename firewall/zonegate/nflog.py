@@ -100,6 +100,7 @@ class TrafficLog:
         self.lock = threading.Lock()
         self.error = ""
         self.active = False
+        self.enrich = None  # optional callable that adds fields (e.g. the user) to a record
         self._seq = 0
 
     def start(self):
@@ -148,6 +149,11 @@ class TrafficLog:
                         self.add(record)
 
     def add(self, record):
+        if self.enrich:
+            try:
+                self.enrich(record)
+            except Exception:
+                pass
         with self.lock:
             self.records.append(record)
             if self.path:
@@ -159,6 +165,31 @@ class TrafficLog:
                         fh.write(json.dumps(record) + "\n")
                 except OSError:
                     pass
+
+    def summary(self, top=8):
+        """Who and what is busiest in the records held in memory."""
+        with self.lock:
+            rows = list(self.records)
+        tallies = {k: collections.Counter() for k in
+                   ("sources", "destinations", "blocked_sources", "services", "rules", "users")}
+        allowed = blocked = 0
+        for r in rows:
+            ok = r.get("action") == "allow"
+            allowed += ok
+            blocked += not ok
+            tallies["sources"][r.get("src", "?")] += 1
+            tallies["destinations"][r.get("dst", "?")] += 1
+            tallies["rules"][r.get("rule", "?")] += 1
+            if not ok:
+                tallies["blocked_sources"][r.get("src", "?")] += 1
+            if r.get("dport") is not None:
+                tallies["services"]["%s/%s" % (r.get("proto", "?"), r["dport"])] += 1
+            if r.get("user"):
+                tallies["users"][r["user"]] += 1
+        out = {k: [{"name": n, "count": c} for n, c in v.most_common(top)] for k, v in tallies.items()}
+        out.update(total=len(rows), allowed=allowed, blocked=blocked,
+                   since=rows[0].get("time") if rows else None)
+        return out
 
     def query(self, limit=200, text=""):
         text = text.lower().strip()

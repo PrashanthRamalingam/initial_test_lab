@@ -47,7 +47,8 @@ CLIENT = r"""
 import socket, sys, time
 start = time.time()
 try:
-    s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=1.5)
+    source = (sys.argv[3], 0) if len(sys.argv) > 3 else None
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=1.5, source_address=source)
     print("open", s.recv(100).decode())
 except ConnectionRefusedError:
     print("refused %.2f" % (time.time() - start))
@@ -73,6 +74,49 @@ for method, path, body in steps:
 print(json.dumps(out))
 """
 
+
+BURST = r"""
+import socket, sys, threading
+host, port, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+opened = []
+def one():
+    try:
+        s = socket.create_connection((host, port), timeout=1.0); s.recv(100); s.close(); opened.append(1)
+    except OSError:
+        pass
+threads = [threading.Thread(target=one) for _ in range(count)]
+for t in threads: t.start()
+for t in threads: t.join()
+print(len(opened))
+"""
+
+FAKE_DNS = r"""
+# An "internet" DNS server: names under video.example live at one address, everything else at another.
+import socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("203.0.113.50", 53))
+while True:
+    data, peer = s.recvfrom(512)
+    i, labels = 12, []
+    while data[i]:
+        labels.append(data[i + 1:i + 1 + data[i]].decode()); i += 1 + data[i]
+    question = data[12:i + 5]
+    qtype = struct.unpack("!H", data[i + 1:i + 3])[0]
+    name = ".".join(labels).lower()
+    address = sys.argv[1] if name == "video.example" or name.endswith(".video.example") else sys.argv[2]
+    answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4) + socket.inet_aton(address) if qtype == 1 else b""
+    s.sendto(data[:2] + struct.pack("!HHHHH", 0x8180, 1, 1 if answer else 0, 0, 0) + question + answer, peer)
+"""
+
+PORTAL = r"""
+import json, sys, urllib.request, urllib.error
+base, path, body = sys.argv[1], sys.argv[2], sys.argv[3]
+req = urllib.request.Request(base + path, method="POST" if body != "-" else "GET", data=body.encode() if body != "-" else None)
+req.add_header("X-ZG-Portal", "1")
+try:
+    with urllib.request.urlopen(req, timeout=3) as res: print(json.dumps([res.status, json.loads(res.read())]))
+except urllib.error.HTTPError as e: print(json.dumps([e.code, json.loads(e.read() or b"{}")]))
+except OSError as e: print(json.dumps([0, {"error": str(e)}]))
+"""
 
 DNS = r"""
 import socket, struct, sys
@@ -112,6 +156,10 @@ try:
 except OSError as e:
     print("no-reply", e)
 """
+
+
+def model_days():
+    return ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
 def sh(*cmd, check=True):
@@ -360,6 +408,158 @@ class LiveFirewallTest(unittest.TestCase):
         self.api("in", "10.1.0.1", [["PUT", "/api/config/candidate", current], ["POST", "/api/commit", {}]])
         self.assertEqual(self.connect("out", "10.1.0.10", 80), "blocked", "a disabled user can no longer get in")
         ns("out", "ip", "link", "del", "zgtwgc0")
+
+    def apply(self, cfg, comment=""):
+        put, commit = self.api("in", "10.1.0.1", [["PUT", "/api/config/candidate", cfg],
+                                                   ["POST", "/api/commit", {"comment": comment}]])
+        self.assertEqual((put[0], put[1].get("errors"), commit[0]), (200, [], 200), (put, commit))
+        return put[1]["warnings"]
+
+    def counters(self):
+        return self.api("in", "10.1.0.1", [["GET", "/api/counters", None]])[0][1]["counters"]
+
+    def test_86_spoofed_sources_and_floods(self):
+        # A host on the internet side pretends to be an office address.
+        ns("out", "ip", "addr", "add", "10.1.0.99/32", "dev", "s0")
+        before = self.counters().get("sys:anti-spoof", {"packets": 0})["packets"]
+        self.assertEqual(self.connect("out", "203.0.113.1", 8080), "open dmz 203.0.113.50", "an honest source is served")
+        self.assertEqual(ns("out", PY, "-c", CLIENT, "203.0.113.1", "8080", "10.1.0.99").stdout.strip(), "blocked")
+        self.assertGreater(self.counters()["sys:anti-spoof"]["packets"], before,
+                           "the forged packets were dropped by the reverse-path check")
+        ns("out", "ip", "addr", "del", "10.1.0.99/32", "dev", "s0")
+        logs = self.api("in", "10.1.0.1", [["GET", "/api/logs?q=anti-spoof", None]])[0][1]["records"]
+        self.assertIn("10.1.0.99", {r["src"] for r in logs})
+
+        # Flood protection: one outside address may open only a few new connections per second.
+        cfg = config()
+        cfg["system"]["protection"] = {"flood": {"enabled": True, "zones": ["outside"], "new_per_second": 5}}
+        self.apply(cfg, "flood protection")
+        burst = lambda origin, host, port: int(ns(origin, PY, "-c", BURST, host, str(port), "60").stdout.strip())
+        got = burst("out", "203.0.113.1", 8080)
+        self.assertTrue(5 <= got <= 30, "a burst of 60 from one outside address is cut down (got %d)" % got)
+        self.assertGreater(self.counters()["sys:flood"]["packets"], 0)
+        self.assertEqual(burst("in", "203.0.113.50", 80), 60, "zones without the limit are not slowed")
+        time.sleep(1.5)
+        self.assertEqual(self.connect("out", "203.0.113.1", 8080), "open dmz 203.0.113.50", "and the limit lifts by itself")
+        self.apply(config(), "flood protection off")
+
+    def test_87_schedules_and_expiry(self):
+        now = time.localtime()
+        clock = lambda shift: "%02d:%02d" % ((now.tm_hour + shift) % 24, now.tm_min)
+        today = model_days()[now.tm_wday]
+        other_days = [d for d in model_days() if d != today]
+        day = lambda shift: time.strftime("%Y-%m-%d", time.localtime(time.time() + shift * 86400))
+        cfg = config()
+        cfg["schedules"] = [
+            {"name": "now", "days": [today], "start": clock(-1), "end": clock(1)},
+            {"name": "later", "days": [], "start": clock(2), "end": clock(3)},
+            {"name": "other-days", "days": other_days, "start": clock(-1), "end": clock(1)},
+        ]
+        cfg["security_rules"] = [
+            {"name": "ssh-in-hours", "from": ["inside"], "to": ["outside"], "service": ["tcp/22"],
+             "schedule": "now", "action": "allow"},
+            {"name": "alt-later", "from": ["inside"], "to": ["outside"], "service": ["tcp/2222"],
+             "schedule": "later", "action": "allow"},
+            {"name": "alt-other-days", "from": ["inside"], "to": ["outside"], "service": ["tcp/2222"],
+             "schedule": "other-days", "action": "allow"},
+            {"name": "old-exception", "from": ["dmz"], "to": ["inside"], "service": ["http"],
+             "expires": day(-1), "action": "allow"},
+        ] + cfg["security_rules"]
+        warnings = self.apply(cfg, "schedules")
+        self.assertIn("expired on %s" % day(-1), json.dumps(warnings))
+        self.assertEqual(self.connect("in", "203.0.113.50", 22), "open out 203.0.113.1", "inside its schedule the rule allows")
+        self.assertTrue(self.connect("in", "203.0.113.50", 2222).startswith("refused"),
+                        "outside their hours or days the scheduled rules are skipped and the next rule decides")
+        self.assertEqual(self.connect("dmz", "10.1.0.10", 80), "blocked", "an expired rule no longer matches")
+        cfg["security_rules"][3]["expires"] = day(1)
+        cfg["security_rules"][0]["schedule"] = "later"
+        self.apply(cfg, "schedules swapped")
+        self.assertEqual(self.connect("dmz", "10.1.0.10", 80), "open in 10.2.0.10", "a rule that has not expired works")
+        self.assertEqual(self.connect("in", "203.0.113.50", 22), "blocked")
+        self.apply(config(), "schedules removed")
+
+    def test_88_applications(self):
+        for extra in ("203.0.113.90", "203.0.113.91"):
+            ns("out", "ip", "addr", "add", extra + "/24", "dev", "s0")
+        self.procs.insert(0, subprocess.Popen(["ip", "netns", "exec", NS["out"], PY, "-c", FAKE_DNS,
+                                               "203.0.113.90", "203.0.113.91"]))
+        time.sleep(0.4)
+        dns = lambda name: ns("in", PY, "-c", DNS, "10.1.0.1", name).stdout.strip()
+        cfg = config()
+        cfg["applications"] = [{"name": "video", "domains": ["video.example"]}]
+        cfg["security_rules"].insert(0, {"name": "no-video", "from": ["inside"], "to": ["outside"],
+                                         "applications": ["video"], "action": "reject"})
+        self.apply(cfg, "application rule")
+        self.assertEqual(self.connect("in", "203.0.113.90", 80), "open out 203.0.113.1",
+                         "an address is not tied to the application until a device looks the name up")
+        self.assertEqual(dns("www.video.example"), "A 203.0.113.90")
+        self.assertEqual(dns("news.example"), "A 203.0.113.91")
+        self.assertTrue(self.connect("in", "203.0.113.90", 80).startswith("refused"),
+                        "after the lookup the application's address is matched by the rule")
+        self.assertEqual(self.connect("in", "203.0.113.91", 80), "open out 203.0.113.1", "other sites are untouched")
+        cfg["system"]["hostname"] = "testfw2"
+        self.apply(cfg, "unrelated change")
+        self.assertTrue(self.connect("in", "203.0.113.90", 80).startswith("refused"),
+                        "learned addresses survive a reload of the rules")
+        seen = {(r["rule"], r["dst"]) for r in
+                self.api("in", "10.1.0.1", [["GET", "/api/logs?limit=50", None]])[0][1]["records"]}
+        self.assertIn(("no-video", "203.0.113.90"), seen)
+
+        # The other way to stop an application: refuse to resolve its names at all.
+        cfg = config()
+        cfg["applications"] = [{"name": "video", "domains": ["video.example"]}]
+        cfg["dns"]["filter"]["block_apps"] = ["video"]
+        self.apply(cfg, "application blocked by name")
+        self.assertEqual(dns("cdn.video.example"), "A 0.0.0.0")
+        self.assertEqual(dns("news.example"), "A 203.0.113.91")
+        self.apply(config(), "applications removed")
+
+    def test_89_users_and_sign_in(self):
+        ns("in", "ip", "addr", "add", "10.1.0.20/24", "dev", "c0")
+        portal = lambda origin, host, path, body="-": json.loads(
+            ns(origin, PY, "-c", PORTAL, "http://%s:8444" % host, path, body if body == "-" else json.dumps(body)).stdout)
+        cfg = config()
+        cfg["users"] = [{"name": "asha", "groups": ["staff"]}, {"name": "printer", "addresses": ["10.1.0.20"]}]
+        cfg["identity"] = {"portal": {"enabled": True, "zones": ["inside"], "hours": 1}}
+        cfg["security_rules"].insert(0, {"name": "staff-ssh", "from": ["inside"], "to": ["outside"],
+                                         "users": ["staff"], "service": ["tcp/22"], "action": "allow"})
+        cfg["security_rules"].insert(1, {"name": "printer-alt", "from": ["inside"], "to": ["outside"],
+                                         "users": ["printer"], "service": ["tcp/2222"], "action": "allow"})
+        self.apply(cfg, "users")
+        ssh = lambda source=None: ns("in", PY, "-c", CLIENT, "203.0.113.50", "22", *([source] if source else [])).stdout.strip()
+        self.assertEqual(ssh(), "blocked", "nobody is signed in yet")
+        self.assertEqual(ns("in", PY, "-c", CLIENT, "203.0.113.50", "2222", "10.1.0.20").stdout.strip(),
+                         "open out 203.0.113.1", "a user with a fixed address needs no sign-in")
+        self.assertTrue(self.connect("in", "203.0.113.50", 2222).startswith("refused"), "other devices do not get that rule")
+
+        set_pw = self.api("in", "10.1.0.1", [["POST", "/api/users/password", {"name": "asha", "password": "correct horse 42"}],
+                                             ["POST", "/api/users/password", {"name": "nobody", "password": "correct horse 42"}]])
+        self.assertEqual([r[0] for r in set_pw], [200, 400])
+        self.assertEqual(portal("out", "203.0.113.1", "/api/portal")[0], 0, "the sign-in page is not offered to the internet")
+        self.assertEqual(portal("in", "10.1.0.1", "/api/portal")[1]["user"], "")
+        self.assertEqual(portal("in", "10.1.0.1", "/api/portal/login", {"username": "asha", "password": "wrong"})[0], 401)
+        self.assertEqual(ssh(), "blocked")
+        ok = portal("in", "10.1.0.1", "/api/portal/login", {"username": "Asha", "password": "correct horse 42"})
+        self.assertEqual((ok[0], ok[1]["user"], ok[1]["address"]), (200, "asha", "10.1.0.10"))
+        self.assertEqual(ssh(), "open out 203.0.113.1", "signing in takes effect at once, through the group rule")
+        self.assertEqual(ssh("10.1.0.20"), "blocked", "another device on the same network is not signed in")
+        status, logs = self.api("in", "10.1.0.1", [["GET", "/api/users/status", None], ["GET", "/api/logs?q=staff-ssh", None]])
+        asha = [u for u in status[1]["users"] if u["name"] == "asha"][0]
+        self.assertTrue(asha["has_password"])
+        self.assertEqual([s["ip"] for s in asha["signed_in"]], ["10.1.0.10"])
+        self.assertEqual(logs[1]["records"][0].get("user"), "asha", "the traffic log names the user")
+
+        cfg["system"]["hostname"] = "testfw3"
+        self.apply(cfg, "unrelated change")
+        self.assertEqual(ssh(), "open out 203.0.113.1", "a sign-in survives a reload of the rules")
+        self.assertEqual(portal("in", "10.1.0.1", "/api/portal/logout", {})[1]["user"], "")
+        self.assertEqual(ssh(), "blocked", "signing out removes the access at once")
+        for _ in range(5):
+            portal("in", "10.1.0.1", "/api/portal/login", {"username": "asha", "password": "guess"})
+        locked = portal("in", "10.1.0.1", "/api/portal/login", {"username": "asha", "password": "correct horse 42"})
+        self.assertEqual(locked[0], 401, "repeated wrong passwords lock the address out for a while")
+        self.apply(config(), "users removed")
+        ns("in", "ip", "addr", "del", "10.1.0.20/24", "dev", "c0")
 
     def test_9_confirmed_commit_survives_restart(self):
         cfg = config()

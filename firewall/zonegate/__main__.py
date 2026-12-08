@@ -13,7 +13,9 @@ from .auth import Auth, password_problem
 from .compiler import LOG_GROUP, compile_ruleset
 from .engine import DryRunBackend, Engine, NftBackend
 from .feeds import FeedStore
+from .identity import Identity
 from .nflog import TrafficLog
+from .portal import build_portal
 from .server import build_server, ensure_certificate
 from .services import NoServices, ServiceManager
 from .updater import Updater
@@ -35,11 +37,21 @@ def cmd_run(args):
 
     store = FeedStore(args.data)
     services = NoServices(args.data) if args.dry_run else ServiceManager(args.data, store)
-    engine = Engine(args.data, backend, mgmt_port=port, services=services, store=store)
+    portal_host, _, portal_port = args.portal_listen.rpartition(":")
+    portal_host, portal_port = portal_host or "0.0.0.0", int(portal_port)
+    identity = Identity(args.data, backend.add_element, backend.del_element)
+    engine = Engine(args.data, backend, mgmt_port=port, services=services, store=store, identity=identity,
+                    portal_port=portal_port)
     auth = Auth(args.data)
     first_password = auth.ensure_admin()
 
     traffic = TrafficLog(LOG_GROUP, os.path.join(args.data, "traffic.log"))
+
+    def add_user(record):
+        name = identity.who(engine.running, record.get("src", ""))
+        if name:
+            record["user"] = name
+    traffic.enrich = add_user
     if args.dry_run:
         traffic.error = "traffic logging is off in dry-run mode"
     else:
@@ -51,10 +63,16 @@ def cmd_run(args):
     if not args.dry_run:
         def feed_loop():
             # Refresh downloaded block lists once a day; check every 15 minutes.
+            # Schedules are stored by the kernel as clock offsets, so reload
+            # when the clock's offset changes (summer and winter time).
             import time
+            offset = time.localtime().tm_gmtoff
             while True:
                 try:
-                    if store.update(engine.running):
+                    changed = store.update(engine.running)
+                    now_offset = time.localtime().tm_gmtoff
+                    if changed or now_offset != offset:
+                        offset = now_offset
                         engine.refresh()
                 except Exception:
                     pass
@@ -84,6 +102,13 @@ def cmd_run(args):
     updater = Updater(app_dir, args.data, restart=None if args.dry_run else restart)
     httpd = build_server(engine, auth, traffic, host, port, cert, key, updater)
     updater.started_ok()
+    if not args.dry_run:
+        import threading
+        try:
+            portal = build_portal(engine, identity, portal_host, portal_port, cert, key)
+            threading.Thread(target=portal.serve_forever, daemon=True).start()
+        except OSError as exc:
+            print("WARNING: the user sign-in page could not start on port %d: %s" % (portal_port, exc), flush=True)
     if not args.dry_run:
         import threading
         threading.Thread(target=updater.loop, daemon=True, args=(
@@ -140,11 +165,11 @@ def cmd_selftest(args):
     """Prove that this copy of the program is complete and works.  An update
     is only installed after its own self-test has passed."""
     import importlib
-    for name in ("auth", "compiler", "ed25519", "engine", "feeds", "matcher", "model", "nflog", "server",
-                 "services", "updater", "vendor", "vpn"):
+    for name in ("apps", "auth", "compiler", "ed25519", "engine", "feeds", "health", "identity", "matcher", "model",
+                 "nflog", "portal", "server", "services", "updater", "vendor", "vpn"):
         importlib.import_module("zonegate." + name)
     here = os.path.dirname(os.path.abspath(__file__))
-    for name in ("index.html", "app.js", "style.css"):
+    for name in ("index.html", "app.js", "style.css", "portal.html", "portal.js"):
         if os.path.getsize(os.path.join(here, "ui", name)) < 100:
             sys.exit("interface file %s is damaged" % name)
     cfg = model.normalize(model.default_config())
@@ -171,6 +196,7 @@ def main(argv=None):
 
     run = sub.add_parser("run", help="start the firewall manager and web interface")
     run.add_argument("--listen", default="0.0.0.0:8443", help="address:port for the web interface")
+    run.add_argument("--portal-listen", default="0.0.0.0:8444", help="address:port for the user sign-in page")
     run.add_argument("--dry-run", action="store_true", help="do not touch the kernel; try the interface safely")
     run.add_argument("--insecure-http", action="store_true", help="serve plain HTTP (testing only)")
     run.add_argument("--cert", help="TLS certificate file (PEM)")

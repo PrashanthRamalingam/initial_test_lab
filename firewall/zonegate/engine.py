@@ -75,6 +75,28 @@ class NftBackend:
     def flush(self):
         return self._run(["delete", "table", "inet", TABLE])
 
+    def set_elements(self, name):
+        """[(address, seconds_left)] for the timed elements of a set."""
+        try:
+            proc = subprocess.run([self.nft, "-j", "list", "set", "inet", TABLE, name],
+                                  capture_output=True, text=True, timeout=15)
+            data = json.loads(proc.stdout) if proc.returncode == 0 else {}
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return []
+        out = []
+        for item in data.get("nftables", []):
+            for elem in (item.get("set") or {}).get("elem", []):
+                inner = elem.get("elem") if isinstance(elem, dict) else None
+                if isinstance(inner, dict) and isinstance(inner.get("val"), str) and inner.get("expires"):
+                    out.append((inner["val"], int(inner["expires"])))
+        return out
+
+    def add_element(self, name, address, seconds):
+        return self._run(["add", "element", "inet", TABLE, name, "{ %s timeout %ds }" % (address, int(seconds))])
+
+    def del_element(self, name, address):
+        return self._run(["delete", "element", "inet", TABLE, name, "{ %s }" % address])
+
 
 class DryRunBackend:
     """Accepts every ruleset and touches nothing.  For demos and development."""
@@ -93,6 +115,15 @@ class DryRunBackend:
 
     def counters(self):
         return {}
+
+    def set_elements(self, name):
+        return []
+
+    def add_element(self, name, address, seconds):
+        return True, ""
+
+    def del_element(self, name, address):
+        return True, ""
 
     def flush(self):
         self.applied = ""
@@ -124,10 +155,13 @@ class CommitError(Exception):
 
 
 class Engine:
-    def __init__(self, data_dir, backend, mgmt_port=8443, services=None, store=None):
+    def __init__(self, data_dir, backend, mgmt_port=8443, services=None, store=None, identity=None,
+                 portal_port=8444):
         self.data_dir = data_dir
         self.backend = backend
         self.mgmt_port = mgmt_port
+        self.identity = identity
+        self.portal_port = portal_port
         self.services = services or NoServices()
         self.store = store
         self.lock = threading.RLock()
@@ -158,7 +192,16 @@ class Engine:
             return self.candidate != self.running
 
     def compile(self, cfg):
-        return compile_ruleset(cfg, self.mgmt_port, self.store)
+        # Addresses learned while running must survive the reload: sign-ins
+        # come from the identity store, application addresses from the kernel.
+        carry = {}
+        for name in model.rule_apps(cfg):
+            found = self.backend.set_elements(model.set_name("a", name))
+            if found:
+                carry[model.set_name("a", name)] = found
+        if self.identity is not None:
+            carry.update(self.identity.carry(cfg))
+        return compile_ruleset(cfg, self.mgmt_port, self.store, carry, self.portal_port)
 
     # -- candidate ----------------------------------------------------------
     def set_candidate(self, cfg, user="system"):

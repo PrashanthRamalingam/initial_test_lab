@@ -12,6 +12,7 @@ import subprocess
 import time
 
 from . import feeds as feedlib
+from . import model
 from .model import Resolver
 from .vpn import WireGuard, WireGuardError
 
@@ -55,6 +56,12 @@ def render_dnsmasq(cfg, store, base_dir, block_file):
             block_lines = ["address=/%s/#" % d for d in feedlib.blocked_domains(cfg, store)]
             lines += ["server=/%s/#" % d for d in dns["filter"]["allow"]]
             lines.append("conf-file=%s" % block_file)
+        # Addresses that application domains resolve to go into kernel sets,
+        # which is what rules naming an application match on.
+        for name in model.rule_apps(cfg):
+            domains = model.app_domains(cfg, [name])
+            if domains:
+                lines.append("nftset=/%s/4#inet#zonegate#%s" % ("/".join(domains), model.set_name("a", name)))
     else:
         lines.append("port=0")
 

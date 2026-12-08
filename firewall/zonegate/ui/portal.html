@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network sign-in</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="login">
+  <form id="form" class="login-card">
+    <h1 id="product">Network sign-in</h1>
+    <p id="intro" class="muted">Sign in to use this network.</p>
+    <div id="fields">
+      <label>User name<input id="user" autocomplete="username" autocapitalize="none" required></label>
+      <label>Password<input id="pass" type="password" autocomplete="current-password" required></label>
+    </div>
+    <p id="error" class="error-text"></p>
+    <button id="go" class="btn primary" type="submit">Sign in</button>
+    <button id="out" class="btn hidden" type="button">Sign out</button>
+  </form>
+</div>
+<script src="portal.js"></script>
+</body>
+</html>

@@ -7,7 +7,9 @@ then source NAT.
 
 import ipaddress
 
-from .model import ConfigError, Resolver, in_ranges
+import datetime
+
+from .model import ConfigError, Resolver, in_ranges, principals, user_principals
 
 
 def _zone_ok(zone_set, zone):
@@ -53,6 +55,28 @@ def trace(cfg, packet):
     steps = []
     ip = lambda n: str(ipaddress.IPv4Address(n))
 
+    # Who and what: a named user (or the owner of a fixed address) and,
+    # optionally, the application the connection belongs to.
+    user = str(packet.get("user", "") or "").strip().lower()
+    application = str(packet.get("application", "") or "").strip()
+    people = principals(cfg)
+    if user and user not in {u["name"] for u in cfg["users"]}:
+        raise ConfigError("unknown user: %s" % user)
+    if application and application not in {a["name"] for a in cfg["applications"]}:
+        raise ConfigError("unknown application: %s" % application)
+    member_of = set(user_principals(cfg, user)) if user else {
+        name for name, addrs in people.items() if ip(src) in addrs}
+    today = datetime.date.today().isoformat()
+
+    def extras_ok(rule):
+        if "any" not in rule["users"] and not member_of & set(rule["users"]):
+            return False
+        if "any" not in rule["applications"] and application not in rule["applications"]:
+            return False
+        if rule["expires"] and rule["expires"] <= today:
+            return False
+        return True
+
     # 1. destination NAT
     for rule in cfg["nat_rules"]:
         if not rule["enabled"] or rule["type"] != "destination":
@@ -89,9 +113,13 @@ def trace(cfg, packet):
             and _addr_ok(res.addresses(rule["source"]), src)
             and _addr_ok(res.addresses(rule["destination"]), dst)
             and _svc_ok(res.services(rule["service"]), proto, port)
+            and extras_ok(rule)
         ):
             verdict, matched = rule["action"], rule["name"]
             steps.append("Access rules: rule '%s' matched, action %s" % (matched, verdict))
+            if rule["schedule"]:
+                steps.append("Note: rule '%s' only applies during schedule '%s'; outside it the next matching rule decides"
+                             % (matched, rule["schedule"]))
             break
     if verdict is None:
         if from_zone == to_zone:

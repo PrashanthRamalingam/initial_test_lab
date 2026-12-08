@@ -6,6 +6,7 @@ valid configuration is.
 """
 
 import copy
+import datetime
 import ipaddress
 import re
 
@@ -39,6 +40,10 @@ def default_config():
                 "ping": True,
             },
             "updates": {"auto_check": True, "auto_install": False, "hour": 3},
+            "protection": {
+                "anti_spoof": True,
+                "flood": {"enabled": False, "zones": [], "new_per_second": 100},
+            },
         },
         "zones": [],
         "addresses": [],
@@ -53,6 +58,10 @@ def default_config():
             {"name": "rdp", "protocol": "tcp", "ports": "3389"},
             {"name": "ping", "protocol": "icmp", "ports": ""},
         ],
+        "schedules": [],
+        "applications": [],
+        "users": [],
+        "identity": {"portal": {"enabled": False, "zones": [], "hours": 12}},
         "security_rules": [],
         "nat_rules": [],
         "dhcp": [],
@@ -61,7 +70,7 @@ def default_config():
             "zones": [],
             "upstream": ["1.1.1.1", "9.9.9.9"],
             "records": [],
-            "filter": {"enabled": False, "block": [], "allow": [], "feeds": []},
+            "filter": {"enabled": False, "block": [], "allow": [], "block_apps": [], "feeds": []},
         },
         "blocklist": {
             "enabled": False,
@@ -128,6 +137,8 @@ def normalize(cfg):
     system = cfg.get("system") if isinstance(cfg.get("system"), dict) else {}
     mgmt = system.get("mgmt") if isinstance(system.get("mgmt"), dict) else {}
     updates = system.get("updates") if isinstance(system.get("updates"), dict) else {}
+    prot = system.get("protection") if isinstance(system.get("protection"), dict) else {}
+    flood = prot.get("flood") if isinstance(prot.get("flood"), dict) else {}
     out["system"] = {
         "hostname": str(system.get("hostname", base["system"]["hostname"]))[:63],
         "log_default_deny": bool(system.get("log_default_deny", True)),
@@ -141,6 +152,14 @@ def normalize(cfg):
             "auto_check": bool(updates.get("auto_check", True)),
             "auto_install": bool(updates.get("auto_install", False)),
             "hour": min(23, max(0, _int(updates.get("hour", 3), 3))),
+        },
+        "protection": {
+            "anti_spoof": bool(prot.get("anti_spoof", True)),
+            "flood": {
+                "enabled": bool(flood.get("enabled", False)),
+                "zones": _as_list(flood.get("zones")),
+                "new_per_second": _int(flood.get("new_per_second", 100), 100),
+            },
         },
     }
 
@@ -181,6 +200,43 @@ def normalize(cfg):
         }
         for s in rows("services")
     ]
+    out["schedules"] = [
+        {
+            "name": str(s.get("name", "")).strip(),
+            "days": [d.lower()[:3] for d in _as_list(s.get("days"))],
+            "start": str(s.get("start", "")).strip(),
+            "end": str(s.get("end", "")).strip(),
+            "description": str(s.get("description", ""))[:200],
+        }
+        for s in rows("schedules")
+    ]
+    out["applications"] = [
+        {
+            "name": str(a.get("name", "")).strip(),
+            "domains": [d.lower().strip(".") for d in _as_list(a.get("domains"))],
+            "description": str(a.get("description", ""))[:200],
+        }
+        for a in rows("applications")
+    ]
+    out["users"] = [
+        {
+            "name": str(u.get("name", "")).strip().lower(),
+            "groups": [g.lower() for g in _as_list(u.get("groups"))],
+            "addresses": _as_list(u.get("addresses")),
+            "enabled": bool(u.get("enabled", True)),
+            "description": str(u.get("description", ""))[:200],
+        }
+        for u in rows("users")
+    ]
+    ident = cfg.get("identity") if isinstance(cfg.get("identity"), dict) else {}
+    portal = ident.get("portal") if isinstance(ident.get("portal"), dict) else {}
+    out["identity"] = {
+        "portal": {
+            "enabled": bool(portal.get("enabled", False)),
+            "zones": _as_list(portal.get("zones")),
+            "hours": _int(portal.get("hours", 12), 12),
+        }
+    }
     out["security_rules"] = [
         {
             "name": str(r.get("name", "")).strip(),
@@ -189,6 +245,10 @@ def normalize(cfg):
             "source": _as_list(r.get("source", ["any"])) or ["any"],
             "destination": _as_list(r.get("destination", ["any"])) or ["any"],
             "service": _as_list(r.get("service", ["any"])) or ["any"],
+            "users": [u.lower() for u in _as_list(r.get("users", ["any"]))] or ["any"],
+            "applications": _as_list(r.get("applications", ["any"])) or ["any"],
+            "schedule": str(r.get("schedule", "") or "").strip(),
+            "expires": str(r.get("expires", "") or "").strip(),
             "action": str(r.get("action", "deny")).strip().lower(),
             "log": bool(r.get("log", True)),
             "enabled": bool(r.get("enabled", True)),
@@ -261,6 +321,7 @@ def normalize(cfg):
             "enabled": bool(flt.get("enabled", False)),
             "block": [d.lower() for d in _as_list(flt.get("block"))],
             "allow": [d.lower() for d in _as_list(flt.get("allow"))],
+            "block_apps": _as_list(flt.get("block_apps")),
             "feeds": _feeds(flt.get("feeds")),
         },
     }
@@ -559,7 +620,10 @@ def validate(cfg):
     taken = check_names("addresses", cfg["addresses"], "address")
     check_names("address_groups", cfg["address_groups"], "address group", taken)
     check_names("services", cfg["services"], "service")
-    check_names("security_rules", cfg["security_rules"], "security rule")
+    check_names("security_rules", cfg["security_rules"], "access rule")
+    check_names("schedules", cfg["schedules"], "schedule")
+    check_names("applications", cfg["applications"], "application")
+    people = _validate_library(cfg, err, warn)
     check_names("nat_rules", cfg["nat_rules"], "NAT rule")
 
     res = Resolver(cfg)
@@ -616,7 +680,7 @@ def validate(cfg):
 
     resolved = []
     for rule in cfg["security_rules"]:
-        where = "security rule '%s'" % rule["name"]
+        where = "access rule '%s'" % rule["name"]
         ok = check_zones(where, rule["from"]) & check_zones(where, rule["to"])
         if rule["action"] not in ACTIONS:
             err(where, "action must be allow, deny or reject")
@@ -624,11 +688,15 @@ def validate(cfg):
         ok_s, src = resolve(where, res.addresses, rule["source"])
         ok_d, dst = resolve(where, res.addresses, rule["destination"])
         ok_v, svc = resolve(where, res.services, rule["service"])
+        narrowed = _validate_rule_extras(cfg, rule, where, people, err, warn)
+        if narrowed is None:
+            ok = False
         if ok and ok_s and ok_d and ok_v and rule["enabled"]:
-            entry = (rule, res.zone_set(rule["from"]), res.zone_set(rule["to"]), src, dst, svc)
+            entry = (rule, res.zone_set(rule["from"]), res.zone_set(rule["to"]), src, dst, svc, narrowed)
             for other in resolved:
                 if (
-                    _covers_set(other[1], entry[1])
+                    not other[6]
+                    and _covers_set(other[1], entry[1])
                     and _covers_set(other[2], entry[2])
                     and _covers_ranges(other[3], entry[3])
                     and _covers_ranges(other[4], entry[4])
@@ -639,7 +707,7 @@ def validate(cfg):
             resolved.append(entry)
         if rule["enabled"] and rule["action"] == "allow" and "any" in rule["from"] \
                 and "any" in rule["to"] and "any" in rule["source"] \
-                and "any" in rule["destination"] and "any" in rule["service"]:
+                and "any" in rule["destination"] and "any" in rule["service"] and not narrowed:
             warn(where, "allows everything between all zones")
 
     for rule in cfg["nat_rules"]:
@@ -833,6 +901,170 @@ def _validate_services(cfg, res, owner, err, warn):
             warn("VPN", "interface %s is in no zone, so VPN users cannot reach anything" % vpn["interface"])
         if not vpn["endpoint"]:
             warn("VPN", "no public address is set; client profiles will need it filled in by hand")
+
+
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+USER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,30}$")
+
+
+def principals(cfg):
+    """Every user and group name mapped to the addresses known in advance:
+    the user's fixed addresses plus the address of a VPN user of the same
+    name.  Addresses learned at the sign-in page are added at run time."""
+    vpn = {p["name"].lower(): p["address"] for p in cfg["vpn"]["peers"] if p["enabled"]} if cfg["vpn"]["enabled"] else {}
+    out = {}
+    for user in cfg["users"]:
+        addrs = []
+        if user["enabled"]:
+            addrs = list(user["addresses"])
+            if user["name"] in vpn and vpn[user["name"]] not in addrs:
+                addrs.append(vpn[user["name"]])
+        out.setdefault(user["name"], [])
+        out[user["name"]] = addrs
+        for group in user["groups"]:
+            out.setdefault(group, [])
+            out[group] = sorted(set(out[group]) | set(addrs))
+    return out
+
+
+def user_principals(cfg, name):
+    """The set names a signed-in user belongs to: the user and their groups."""
+    for user in cfg["users"]:
+        if user["name"] == name and user["enabled"]:
+            return [name] + list(user["groups"])
+    return []
+
+
+def set_name(kind, name):
+    """A kernel set name for a user/group ('u') or an application ('a')."""
+    import hashlib
+    return "%s_%s" % (kind, hashlib.sha256(name.encode()).hexdigest()[:12])
+
+
+def app_domains(cfg, names):
+    wanted = set(names)
+    out = []
+    for app in cfg["applications"]:
+        if app["name"] in wanted:
+            out.extend(app["domains"])
+    return sorted(set(out))
+
+
+def rule_apps(cfg):
+    """Applications that enabled rules refer to (they need kernel sets)."""
+    known = {a["name"] for a in cfg["applications"]}
+    used = []
+    for rule in cfg["security_rules"]:
+        if rule["enabled"]:
+            for name in rule["applications"]:
+                if name in known and name not in used:
+                    used.append(name)
+    return used
+
+
+def rule_principals(cfg):
+    known = principals(cfg)
+    used = []
+    for rule in cfg["security_rules"]:
+        if rule["enabled"]:
+            for name in rule["users"]:
+                if name in known and name not in used:
+                    used.append(name)
+    return used
+
+
+def _validate_library(cfg, err, warn):
+    for sched in cfg["schedules"]:
+        where = "schedule '%s'" % sched["name"]
+        if any(d not in DAYS for d in sched["days"]) or len(set(sched["days"])) != len(sched["days"]):
+            err(where, "days must be chosen from mon, tue, wed, thu, fri, sat, sun")
+        if not TIME_RE.match(sched["start"]) or not TIME_RE.match(sched["end"]):
+            err(where, "start and end must be times such as 08:00")
+        elif sched["start"] == sched["end"]:
+            err(where, "start and end must differ")
+    for app in cfg["applications"]:
+        where = "application '%s'" % app["name"]
+        if not app["domains"]:
+            err(where, "list at least one domain")
+        for domain in app["domains"]:
+            if not DOMAIN_RE.match(domain):
+                err(where, "invalid domain: %s" % domain[:60])
+    users, groups = set(), set()
+    for user in cfg["users"]:
+        where = "user '%s'" % user["name"]
+        if not USER_NAME_RE.match(user["name"]) or user["name"] == "any":
+            err(where, "name must be 1-31 lower-case letters, digits, '.', '_' or '-'")
+        elif user["name"] in users:
+            err(where, "duplicate name")
+        users.add(user["name"])
+        for group in user["groups"]:
+            if not USER_NAME_RE.match(group) or group == "any":
+                err(where, "invalid group name: %s" % group[:40])
+            groups.add(group)
+        for addr in user["addresses"]:
+            if not single_ip(addr):
+                err(where, "'%s' is not a single IPv4 address" % addr[:40])
+    for name in sorted(users & groups):
+        err("user '%s'" % name, "a group has the same name; give them different names")
+    known_apps = {a["name"] for a in cfg["applications"]}
+    for name in cfg["dns"]["filter"]["block_apps"]:
+        if name not in known_apps:
+            err("DNS filter", "unknown application: %s" % name)
+    zones = {z["name"] for z in cfg["zones"]}
+    portal = cfg["identity"]["portal"]
+    for name in portal["zones"]:
+        if name not in zones:
+            err("sign-in page", "unknown zone: %s" % name)
+    if not 1 <= portal["hours"] <= 720:
+        err("sign-in page", "sign-ins must last between 1 and 720 hours")
+    if portal["enabled"] and not portal["zones"]:
+        warn("sign-in page", "no zones are chosen, so nobody can reach the sign-in page")
+    flood = cfg["system"]["protection"]["flood"]
+    for name in flood["zones"]:
+        if name not in zones:
+            err("flood protection", "unknown zone: %s" % name)
+    if not 1 <= flood["new_per_second"] <= 100000:
+        err("flood protection", "the limit must be between 1 and 100000 new connections per second")
+    if flood["enabled"] and not flood["zones"]:
+        warn("flood protection", "no zones are chosen, so nothing is limited")
+    return users | groups
+
+
+def _validate_rule_extras(cfg, rule, where, people, err, warn):
+    """Check the user, application, schedule and expiry fields of a rule.
+    Returns True if they narrow the rule, False if not, None on an error."""
+    ok = True
+    for name in rule["users"]:
+        if name != "any" and name not in people:
+            err(where, "unknown user or group: %s" % name)
+            ok = False
+    known_apps = {a["name"] for a in cfg["applications"]}
+    for name in rule["applications"]:
+        if name != "any" and name not in known_apps:
+            err(where, "unknown application: %s" % name)
+            ok = False
+    uses_apps = "any" not in rule["applications"]
+    if uses_apps and rule["enabled"] and not cfg["dns"]["enabled"]:
+        err(where, "application rules need the firewall's DNS service, which is switched off")
+        ok = False
+    if rule["schedule"] and rule["schedule"] not in {s["name"] for s in cfg["schedules"]}:
+        err(where, "unknown schedule: %s" % rule["schedule"])
+        ok = False
+    if rule["expires"]:
+        try:
+            if not DATE_RE.match(rule["expires"]):
+                raise ValueError
+            day = datetime.date.fromisoformat(rule["expires"])
+            if day <= datetime.date.today() and rule["enabled"]:
+                warn(where, "expired on %s and no longer matches anything" % rule["expires"])
+        except ValueError:
+            err(where, "expiry must be a date such as 2027-01-31")
+            ok = False
+    if not ok:
+        return None
+    return bool("any" not in rule["users"] or uses_apps or rule["schedule"] or rule["expires"])
 
 
 def clone(cfg):
