@@ -333,6 +333,48 @@ class ServicesTests(unittest.TestCase):
     def test_full_config_is_valid(self):
         self.assertEqual(model.validate(self.full())[0], [])
 
+    def test_blocked_lookups_are_reported(self):
+        cfg = self.full()
+        cfg["applications"] = [{"name": "video", "domains": ["video.example"]}]
+        cfg["dns"]["filter"]["block_apps"] = ["video"]
+        cfg = model.normalize(cfg)
+        main, _ = services.render_dnsmasq(cfg, self.store, "/d", "/d/block.conf")
+        self.assertIn("log-queries=extra", main)
+        self.assertIn("log-facility=/d/dns.log", main)
+        cfg["dns"]["filter"]["enabled"] = False
+        self.assertNotIn("log-queries", services.render_dnsmasq(cfg, self.store, "/d", "/d/block.conf")[0])
+
+        parse = services.parse_blocked_lookup
+        head = "Dec  8 11:54:17 dnsmasq[196]: "
+        self.assertEqual(parse(head + "1 10.1.0.5/32891 config WWW.Video.example is 0.0.0.0"), ("10.1.0.5", "www.video.example"))
+        self.assertEqual(parse(head + "2 10.1.0.5/52063 config ads.example is ::"), ("10.1.0.5", "ads.example"))
+        for other in ("4 10.1.0.5/43213 config nas.lan is 10.1.0.5",          # a local record
+                      "1 10.1.0.5/32891 query[A] www.video.example from 10.1.0.5",
+                      "3 10.1.0.5/45078 config error is REFUSED (EDE: not ready)",
+                      "7 10.1.0.5/1 reply news.example is 0.0.0.0",          # an upstream answer, not ours
+                      "started, version 2.91 cachesize 10000"):
+            self.assertIsNone(parse(head + other), other)
+
+        mgr = services.ServiceManager(self.dir, self.store)
+        mgr.labels = {"video.example": "app-block:video"}
+        seen = []
+        mgr.watch_blocked(seen.append, pause=0.05)
+        time.sleep(0.15)
+        with open(mgr.dns_log, "a") as fh:
+            fh.write(head + "1 10.1.0.5/1 query[A] cdn.video.example from 10.1.0.5\n")
+            fh.write(head + "1 10.1.0.5/1 config cdn.video.example is 0.0.0.0\n")
+            fh.write(head + "2 10.1.0.5/2 config cdn.video.example is ::\n")       # same device, same name
+            fh.write(head + "3 10.1.0.6/3 config ads.example is 0.0.0.0\n")
+            fh.write(head + "4 10.1.0.6/4 config half.example is 0.0")              # not finished yet
+        time.sleep(0.3)
+        self.assertEqual([(r["rule"], r["src"], r["dst"], r["action"], r["proto"]) for r in seen],
+                         [("app-block:video", "10.1.0.5", "cdn.video.example", "deny", "dns"),
+                          ("web-filter", "10.1.0.6", "ads.example", "deny", "dns")])
+        with open(mgr.dns_log, "a") as fh:
+            fh.write(".0.0\n")
+        time.sleep(0.3)
+        self.assertEqual(seen[-1]["dst"], "half.example")
+
     def test_parse_domain_lists(self):
         text = "# comment\n0.0.0.0 Bad.Example\n127.0.0.1 localhost\n||tracker.example^\nplain.example\n" \
                "not a domain!\n:: ip6.example\n1.2.3.4\nx\"; evil\n"

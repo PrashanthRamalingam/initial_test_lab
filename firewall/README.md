@@ -33,7 +33,7 @@ interface.
 | Trial apply | A change can be applied on trial: unless confirmed in time, the previous rules and services return by themselves. |
 | History and backup | Every applied configuration is saved and can be reloaded; configuration export and import. |
 | Rule tester | Describe a connection (optionally a user and an application) and see which rules it would hit. |
-| Traffic log and insights | One record per new connection that hits a logging rule; busiest and most-blocked sources, services, users and rules. |
+| Traffic log and insights | One record per new connection that hits a logging rule, and one per name the web filter refuses to resolve (shown as `web-filter` or `app-block:<application>`); busiest and most-blocked sources, services, users and rules. |
 | System health | Uptime, load, memory, storage, open connections and link state on the dashboard. |
 | Checks | Refuses invalid configurations; warns about shadowed rules, expired rules, allow-everything rules, open management access. |
 | Accounts | Administrator and read-only roles, two-factor sign-in (authenticator app), login lockout, audit log. |

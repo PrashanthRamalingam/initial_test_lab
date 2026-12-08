@@ -56,6 +56,7 @@ def cmd_run(args):
         traffic.error = "traffic logging is off in dry-run mode"
     else:
         traffic.start()
+        services.watch_blocked(traffic.add)
 
     if not engine.boot():
         print("WARNING: %s" % engine.last_error, flush=True)

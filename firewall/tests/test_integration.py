@@ -512,6 +512,11 @@ class LiveFirewallTest(unittest.TestCase):
         self.apply(cfg, "application blocked by name")
         self.assertEqual(dns("cdn.video.example"), "A 0.0.0.0")
         self.assertEqual(dns("news.example"), "A 203.0.113.91")
+        # Nothing is connected to, so the traffic log learns of the block from the DNS service.
+        time.sleep(1.5)
+        blocked = [r for r in self.api("in", "10.1.0.1", [["GET", "/api/logs?limit=50&q=app-block", None]])[0][1]["records"]]
+        self.assertEqual([(r["rule"], r["action"], r["src"], r["dst"]) for r in blocked],
+                         [("app-block:video", "deny", "10.1.0.10", "cdn.video.example")])
         self.apply(config(), "applications removed")
 
     def test_89_users_and_sign_in(self):

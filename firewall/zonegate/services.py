@@ -6,9 +6,11 @@ changes on commit, and a rolled-back commit puts the old one back.
 """
 
 import os
+import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 
 from . import feeds as feedlib
@@ -23,6 +25,36 @@ class ServiceError(Exception):
 
 def dnsmasq_needed(cfg):
     return cfg["dns"]["enabled"] or any(d["enabled"] for d in cfg["dhcp"])
+
+
+# A lookup the web filter answered with a null address, as dnsmasq logs it:
+#   "... dnsmasq[196]: 2 10.1.0.5/52063 config www.video.example is 0.0.0.0"
+BLOCKED_LOOKUP = re.compile(r": \d+ ([0-9A-Fa-f.:]+)/\d+ config (\S+) is (?:0\.0\.0\.0|::)\s*$")
+DNS_LOG_LIMIT = 2 * 1024 * 1024
+
+
+def parse_blocked_lookup(line):
+    """Return (client address, name) if the log line is a blocked lookup."""
+    m = BLOCKED_LOOKUP.search(line)
+    return (m.group(1), m.group(2).lower().rstrip(".")) if m else None
+
+
+def block_labels(cfg):
+    """Map each blocked application's domains to the label its log entries carry."""
+    flt = cfg["dns"]["filter"]
+    if not (cfg["dns"]["enabled"] and flt["enabled"]):
+        return {}
+    return {d: "app-block:" + name for name in flt["block_apps"] for d in model.app_domains(cfg, [name])}
+
+
+def label_for(labels, name):
+    """The label for a blocked name: its application if one claims it, else the web filter."""
+    parts = name.split(".")
+    for i in range(len(parts)):
+        label = labels.get(".".join(parts[i:]))
+        if label:
+            return label
+    return "web-filter"
 
 
 def render_dnsmasq(cfg, store, base_dir, block_file):
@@ -56,6 +88,9 @@ def render_dnsmasq(cfg, store, base_dir, block_file):
             block_lines = ["address=/%s/#" % d for d in feedlib.blocked_domains(cfg, store)]
             lines += ["server=/%s/#" % d for d in dns["filter"]["allow"]]
             lines.append("conf-file=%s" % block_file)
+            # Blocked lookups never become connections, so the traffic log
+            # learns about them from the DNS service's own log.
+            lines += ["log-queries=extra", "log-facility=%s" % os.path.join(base_dir, "dns.log")]
         # Addresses that application domains resolve to go into kernel sets,
         # which is what rules naming an application match on.
         for name in model.rule_apps(cfg):
@@ -94,7 +129,53 @@ class ServiceManager:
         self.block = os.path.join(self.dir, "dns-block.conf")
         self.error = ""
         self.wg = WireGuard(data_dir)
+        self.dns_log = os.path.join(self.dir, "dns.log")
+        self.labels = {}
         self._kill_stale()
+
+    def watch_blocked(self, report, pause=1.0):
+        """Call report(record) for each lookup the web filter blocks."""
+        threading.Thread(target=self._follow_dns_log, args=(report, pause), daemon=True).start()
+
+    def _follow_dns_log(self, report, pause):
+        try:
+            offset = os.path.getsize(self.dns_log)  # do not replay what happened before this start
+        except OSError:
+            offset = 0
+        recent = {}
+        while True:
+            time.sleep(pause)
+            try:
+                size = os.path.getsize(self.dns_log)
+                if size < offset:
+                    offset = 0
+                if size == offset:
+                    continue
+                with open(self.dns_log, "rb") as fh:
+                    fh.seek(offset)
+                    chunk = fh.read()
+                # Only whole lines; a half-written one is read next time round.
+                chunk = chunk[:chunk.rfind(b"\n") + 1]
+                offset += len(chunk)
+                now = time.time()
+                for line in chunk.decode("utf-8", "replace").splitlines():
+                    hit = parse_blocked_lookup(line)
+                    if not hit:
+                        continue
+                    # A browser asks several times for each name; one entry is enough.
+                    if now - recent.get(hit, 0) < 30:
+                        continue
+                    recent[hit] = now
+                    report({"time": now, "action": "deny", "rule": label_for(self.labels, hit[1]),
+                            "proto": "dns", "src": hit[0], "dst": hit[1], "in": "", "out": ""})
+                if len(recent) > 5000:
+                    recent = {k: t for k, t in recent.items() if now - t < 30}
+                # dnsmasq appends, so emptying the file is safe and keeps it small.
+                if offset >= DNS_LOG_LIMIT and os.path.getsize(self.dns_log) == offset:
+                    os.truncate(self.dns_log, 0)
+                    offset = 0
+            except OSError:
+                continue
 
     def _kill_stale(self):
         """Stop a dnsmasq left behind by a previous manager process."""
@@ -138,6 +219,7 @@ class ServiceManager:
             self.wg.apply(cfg)
         except WireGuardError as exc:
             raise ServiceError(str(exc))
+        self.labels = block_labels(cfg)
         if not dnsmasq_needed(cfg):
             self.stop()
             return
