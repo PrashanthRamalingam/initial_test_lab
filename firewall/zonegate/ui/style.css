@@ -143,6 +143,7 @@ pre {
   border-radius: 8px; overflow: auto; max-height: 420px;
 }
 .diff-add { color: var(--ok); } .diff-del { color: var(--bad); }
+.qr { width: 240px; height: 240px; background: #fff; border-radius: 8px; padding: 6px; display: block; margin: 0 auto; }
 .steps { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
 .toast {
   position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 20;

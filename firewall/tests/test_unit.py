@@ -14,7 +14,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from zonegate import feeds, model, services  # noqa: E402
+from zonegate import feeds, model, services, vpn  # noqa: E402
 from zonegate.auth import Auth, hash_password, verify_password  # noqa: E402
 from zonegate.compiler import compile_ruleset  # noqa: E402
 from zonegate.engine import CommitError, DryRunBackend, Engine  # noqa: E402
@@ -224,6 +224,43 @@ class ServicesTests(unittest.TestCase):
         self.assertIn("http:// or https://", errors(lambda c: c["blocklist"]["feeds"][0].update({"url": "file:///etc/shadow"})))
         self.assertIn("two-letter", errors(lambda c: c["blocklist"].update({"countries": ["korea"]})))
         self.assertIn("local record", errors(lambda c: c["dns"]["records"].append({"name": "x y", "ip": "1.1.1.1"})))
+
+
+class VpnTests(unittest.TestCase):
+    def test_x25519_rfc7748_vector(self):
+        private = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        self.assertEqual(vpn.x25519(private).hex(), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+
+    def test_keypair_and_profile(self):
+        private, public = vpn.generate_keypair()
+        self.assertTrue(model.WG_KEY_RE.match(private) and model.WG_KEY_RE.match(public))
+        self.assertEqual(vpn.public_from_private(private), public)
+        settings = model.normalize({"vpn": {"enabled": True, "endpoint": "vpn.example.com", "port": 51000,
+                                            "address": "10.99.0.1/29", "client_dns": "10.99.0.1",
+                                            "client_routes": ["10.1.0.0/24", "10.2.0.0/24"]}})["vpn"]
+        self.assertEqual(vpn.next_free_address(settings), "10.99.0.2")
+        settings["peers"] = [{"name": "u%d" % i, "public_key": public, "address": "10.99.0.%d" % i, "enabled": True}
+                             for i in range(2, 7)]
+        self.assertIsNone(vpn.next_free_address(settings), "a /29 holds five users")
+        profile = vpn.client_profile(settings, "SERVERPUB", private, "10.99.0.2")
+        for line in ("Address = 10.99.0.2/32", "DNS = 10.99.0.1", "PublicKey = SERVERPUB",
+                     "Endpoint = vpn.example.com:51000", "AllowedIPs = 10.1.0.0/24, 10.2.0.0/24"):
+            self.assertIn(line + "\n", profile)
+
+    def test_vpn_validation_and_firewall_rule(self):
+        cfg = sample()
+        _, public = vpn.generate_keypair()
+        cfg["zones"].append({"name": "vpn", "interfaces": ["wg0"]})
+        cfg["vpn"] = {"enabled": True, "endpoint": "198.51.100.1", "peers": [
+            {"name": "alice", "public_key": public, "address": "10.99.0.2"}]}
+        cfg = model.normalize(cfg)
+        self.assertEqual(model.validate(cfg), ([], []))
+        self.assertIn('udp dport 51820 counter accept comment "sys:vpn"', compile_ruleset(cfg, 8443)[0])
+        for change, text in (({"address": "10.99.0.1"}, "VPN network"), ({"public_key": "short"}, "invalid public key"),
+                             ({"address": "10.50.0.2"}, "inside the VPN network")):
+            bad = model.clone(cfg)
+            bad["vpn"]["peers"][0].update(change)
+            self.assertIn(text, " ".join(e["message"] for e in model.validate(bad)[0]))
 
 
 class MatcherTests(unittest.TestCase):

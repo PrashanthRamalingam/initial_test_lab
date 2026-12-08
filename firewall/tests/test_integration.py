@@ -207,6 +207,7 @@ class LiveFirewallTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        sh("pkill", "-f", "wireguard-go zgtwg", check=False)
         for proc in cls.procs:
             proc.terminate()
         for proc in cls.procs:
@@ -311,6 +312,53 @@ class LiveFirewallTest(unittest.TestCase):
         feeds = self.api("in", "10.1.0.1", [["GET", "/api/feeds", None]])[0][1]["feeds"]
         self.assertEqual({(f["kind"], f["name"], f["entries"]) for f in feeds},
                          {("domains", "testfeed", 1), ("addresses", "testfeed", 2)})
+
+    @unittest.skipUnless(shutil.which("wg") and shutil.which("wireguard-go"), "needs wireguard-tools and wireguard-go")
+    def test_85_remote_access_vpn(self):
+        cfg = config()
+        cfg["zones"].append({"name": "vpn", "interfaces": ["zgtwg0"]})
+        cfg["security_rules"].append({"name": "vpn-to-inside", "from": ["vpn"], "to": ["inside"],
+                                      "service": ["http"], "action": "allow"})
+        cfg["vpn"] = {"enabled": True, "interface": "zgtwg0", "port": 51820, "address": "10.99.0.1/24",
+                      "endpoint": "203.0.113.1", "client_routes": ["10.1.0.0/24"]}
+        put, user, commit, status = self.api("in", "10.1.0.1", [
+            ["PUT", "/api/config/candidate", cfg], ["POST", "/api/vpn/users", {"name": "alice"}],
+            ["POST", "/api/commit", {"comment": "vpn"}], ["GET", "/api/vpn/status", None]])
+        self.assertEqual((put[0], put[1]["errors"], user[0], commit[0]), (200, [], 200, 200), (put, user, commit))
+        profile = user[1]["profile"]
+        self.assertEqual(user[1]["address"], "10.99.0.2")
+        self.assertIn("Endpoint = 203.0.113.1:51820", profile)
+        self.assertIn("<svg", user[1]["qr"])
+        self.assertIn("PublicKey = %s" % status[1]["public_key"], profile)
+        with open(os.path.join(self.dir, "running.json")) as fh:
+            self.assertNotIn(profile.split("PrivateKey = ")[1].split()[0], json.dumps(put) + fh.read(),
+                             "the user's private key is never stored")
+
+        # The "remote worker" is the internet host: bring up its side of the tunnel.
+        key_file = os.path.join(self.dir, "client.key")
+        with open(key_file, "w") as fh:
+            fh.write(profile.split("PrivateKey = ")[1].split()[0])
+        ns("out", "wireguard-go", "zgtwgc0", timeout=30)
+        for cmd in (["wg", "set", "zgtwgc0", "private-key", key_file, "peer", status[1]["public_key"],
+                     "endpoint", "203.0.113.1:51820", "allowed-ips", "10.1.0.0/24", "persistent-keepalive", "5"],
+                    ["ip", "addr", "add", "10.99.0.2/32", "dev", "zgtwgc0"],
+                    ["ip", "link", "set", "zgtwgc0", "up"],
+                    ["ip", "route", "add", "10.1.0.0/24", "dev", "zgtwgc0"]):
+            done = ns("out", *cmd)
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.connect("out", "10.1.0.10", 80), "open in 10.99.0.2",
+                         "the remote user reaches the inside server through the encrypted tunnel")
+        live = self.api("in", "10.1.0.1", [["GET", "/api/vpn/status", None]])[0][1]["users"][0]
+        self.assertEqual(live["name"], "alice")
+        self.assertGreater(live["handshake"], 0)
+        self.assertGreater(live["rx"], 0)
+
+        # Disabling the user cuts them off.
+        current = self.api("in", "10.1.0.1", [["GET", "/api/config", None]])[0][1]
+        current["vpn"]["peers"][0]["enabled"] = False
+        self.api("in", "10.1.0.1", [["PUT", "/api/config/candidate", current], ["POST", "/api/commit", {}]])
+        self.assertEqual(self.connect("out", "10.1.0.10", 80), "blocked", "a disabled user can no longer get in")
+        ns("out", "ip", "link", "del", "zgtwgc0")
 
     def test_9_confirmed_commit_survives_restart(self):
         cfg = config()

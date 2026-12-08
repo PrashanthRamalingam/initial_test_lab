@@ -12,6 +12,7 @@ from . import __version__, model
 from .auth import password_problem
 from .engine import CommitError
 from .matcher import trace
+from . import vpn as vpnlib
 
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
 STATIC = {
@@ -96,7 +97,7 @@ def make_handler(engine, auth, traffic, secure):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+                "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
             )
             for key, value in (extra or {}).items():
                 self.send_header(key, value)
@@ -251,6 +252,36 @@ def make_handler(engine, auth, traffic, secure):
                 return {"text": "" if errors else engine.compile(engine.running)[0]}
             if key == ("GET", "interfaces"):
                 return {"interfaces": system_interfaces()}
+            if key == ("GET", "vpn/status"):
+                wg = engine.services.wg
+                return {
+                    "users": wg.status(engine.running) if wg else [],
+                    "public_key": wg.public_key() if wg else "",
+                }
+            if key == ("POST", "vpn/users"):
+                # Create a VPN user in the candidate and hand out the profile once.
+                data = self._body()
+                wg = engine.services.wg
+                if wg is None:
+                    raise ApiError(400, "the VPN is not available in this mode")
+                name = str(data.get("name", "")).strip()
+                with engine.lock:
+                    cfg = model.clone(engine.candidate)
+                    settings = cfg["vpn"]
+                    if not model.NAME_RE.match(name) or any(p["name"] == name for p in settings["peers"]):
+                        raise ApiError(400, "choose a unique name of letters, digits, '.', '_' or '-'")
+                    try:
+                        address = vpnlib.next_free_address(settings)
+                    except ValueError:
+                        raise ApiError(400, "fix the VPN network address first")
+                    if not address:
+                        raise ApiError(400, "the VPN network has no free addresses left")
+                    private, public = vpnlib.generate_keypair()
+                    settings["peers"].append({"name": name, "public_key": public, "address": address, "enabled": True})
+                    engine.set_candidate(cfg, user)
+                profile = vpnlib.client_profile(settings, wg.public_key(), private, address)
+                engine.audit(user, "vpn-user-created", name)
+                return {"name": name, "address": address, "profile": profile, "qr": vpnlib.qr_svg(profile)}
             if key == ("GET", "dhcp/leases"):
                 return {"leases": engine.services.leases()}
             if key == ("GET", "feeds"):

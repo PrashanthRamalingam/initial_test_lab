@@ -13,6 +13,7 @@ import time
 
 from . import feeds as feedlib
 from .model import Resolver
+from .vpn import WireGuard, WireGuardError
 
 
 class ServiceError(Exception):
@@ -85,6 +86,7 @@ class ServiceManager:
         self.conf = os.path.join(self.dir, "dnsmasq.conf")
         self.block = os.path.join(self.dir, "dns-block.conf")
         self.error = ""
+        self.wg = WireGuard(data_dir)
         self._kill_stale()
 
     def _kill_stale(self):
@@ -105,7 +107,11 @@ class ServiceManager:
         os.replace(path + ".tmp", path)
 
     def check(self, cfg):
-        """Raise ServiceError if dnsmasq would refuse the new configuration."""
+        """Raise ServiceError if a service would refuse the new configuration."""
+        try:
+            self.wg.check(cfg)
+        except WireGuardError as exc:
+            raise ServiceError(str(exc))
         if not dnsmasq_needed(cfg):
             return
         if not shutil.which("dnsmasq"):
@@ -120,6 +126,11 @@ class ServiceManager:
             raise ServiceError("dnsmasq rejected the configuration: %s" % proc.stderr.strip())
 
     def apply(self, cfg):
+        # The VPN interface comes first so DNS and DHCP can bind to it.
+        try:
+            self.wg.apply(cfg)
+        except WireGuardError as exc:
+            raise ServiceError(str(exc))
         if not dnsmasq_needed(cfg):
             self.stop()
             return
@@ -175,6 +186,9 @@ class NoServices:
     """Stand-in for dry-run mode."""
 
     error = ""
+
+    def __init__(self, data_dir=None):
+        self.wg = WireGuard(data_dir, live=False) if data_dir else None
 
     def check(self, cfg):
         pass

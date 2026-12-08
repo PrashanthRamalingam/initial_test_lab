@@ -33,7 +33,7 @@ def cmd_run(args):
         backend = NftBackend()
 
     store = FeedStore(args.data)
-    services = NoServices() if args.dry_run else ServiceManager(args.data, store)
+    services = NoServices(args.data) if args.dry_run else ServiceManager(args.data, store)
     engine = Engine(args.data, backend, mgmt_port=port, services=services, store=store)
     auth = Auth(args.data)
     first_password = auth.ensure_admin()

@@ -631,6 +631,66 @@ pages.blocklist = async main => {
     await feedCard('addresses', 'Downloaded address lists'));
 };
 
+pages.vpn = async main => {
+  const v = S.cand.vpn;
+  let live = { users: [], public_key: '' };
+  try { live = await api('GET', 'vpn/status'); } catch (e) {}
+  const liveBy = Object.fromEntries(live.users.map(u => [u.name, u]));
+  const editSettings = () => openForm('VPN settings', [
+    { key: 'enabled', label: 'Let remote users connect', type: 'check', wide: true },
+    { key: 'endpoint', label: 'Public address of this firewall', placeholder: 'vpn.mycompany.com or 203.0.113.1',
+      hint: 'What remote devices connect to. It goes into every user profile.' },
+    { key: 'port', label: 'UDP port', type: 'number' },
+    { key: 'address', label: 'VPN network (firewall address/size)', placeholder: '10.99.0.1/24' },
+    { key: 'client_dns', label: 'DNS server for VPN users (optional)', placeholder: '10.99.0.1' },
+    { key: 'client_routes', label: 'Networks sent through the VPN', type: 'tokens', options: ['0.0.0.0/0'], wide: true,
+      hint: '0.0.0.0/0 sends all of the user\u2019s traffic through the firewall. List only your office networks to send just those.' },
+    { key: 'interface', label: 'Interface name' },
+  ], { ...v }, out => {
+    Object.assign(v, { ...out, port: Number(out.port) || 51820, client_routes: noAny(out.client_routes).length ? noAny(out.client_routes) : ['0.0.0.0/0'] });
+  });
+  const addUser = async () => {
+    const name = prompt('Name for the new VPN user (letters, digits, dash):');
+    if (!name) return;
+    try {
+      const r = await api('POST', 'vpn/users', { name: name.trim() });
+      await reloadConfigs(); await refreshStatus(); route();
+      const dlg = $('#dialog');
+      const save = () => h('a', { href: URL.createObjectURL(new Blob([r.profile], { type: 'text/plain' })), download: r.name + '.conf' }).click();
+      dlg.replaceChildren(h('form', { method: 'dialog' }, h('h2', {}, 'VPN profile for ' + r.name),
+        h('p', {}, 'Scan this with the WireGuard app on a phone, or download the file for a computer. ',
+          h('b', {}, 'It is shown only once'), ' and the user can connect after you commit.'),
+        r.qr ? h('img', { class: 'qr', alt: 'QR code of the VPN profile', src: 'data:image/svg+xml;base64,' + btoa(r.qr) })
+             : h('p', { class: 'muted' }, 'Install the qrencode package on the firewall to get a QR code here.'),
+        h('pre', { class: 'mono' }, r.profile),
+        h('div', { class: 'dialog-foot' }, h('button', { class: 'btn', type: 'button', onclick: save }, 'Download ' + r.name + '.conf'),
+          h('button', { class: 'btn primary', type: 'submit' }, 'Done'))));
+      dlg.showModal();
+    } catch (e) { fail(e); }
+  };
+  const zoned = S.cand.zones.some(z => z.interfaces.includes(v.interface));
+  const ago = t => (t ? Math.max(0, Math.round((Date.now() / 1000 - t) / 60)) + ' min ago' : 'never');
+  main.append(
+    pageHead('VPN', 'Let staff reach the office network securely from anywhere (WireGuard).',
+      h('button', { class: 'btn primary', onclick: addUser }, 'Add user')),
+    h('div', { class: 'card' }, h('h2', {}, 'Remote access ', onOff(v.enabled)),
+      kv([['Public address', (v.endpoint || 'not set') + ', UDP port ' + v.port], ['VPN network', v.address],
+          ['Sent through the VPN', chips(v.client_routes)], ['Interface', h('span', { class: 'mono' }, v.interface)],
+          ['Firewall public key', h('span', { class: 'mono' }, live.public_key || '-')]]),
+      zoned ? null : h('ul', { class: 'issues' }, h('li', { class: 'wrn' }, 'Add the interface "' + v.interface +
+        '" to a zone (for example a new zone called vpn), then write security rules from that zone. Until then VPN users can connect but reach nothing.')),
+      h('p', {}), h('button', { class: 'btn', onclick: editSettings }, 'Edit')),
+    h('div', { class: 'card' }, h('h2', {}, 'Users'),
+      table(['Name', 'VPN address', 'Last connected', 'Connects from', 'Received / sent', 'Status', ''], v.peers.map(p => {
+        const l = liveBy[p.name] || {};
+        return h('tr', { class: p.enabled ? '' : 'off' }, h('td', {}, h('b', {}, p.name)), h('td', { class: 'mono' }, p.address),
+          h('td', {}, ago(l.handshake)), h('td', { class: 'mono' }, l.endpoint || '-'),
+          h('td', { class: 'num' }, fmt(l.rx) + ' / ' + fmt(l.tx) + ' B'), h('td', {}, onOff(p.enabled)),
+          rowActions(sbtn(p.enabled ? 'Disable' : 'Enable', () => { p.enabled = !p.enabled; saveCand(); }),
+            sbtn('Delete', () => removeItem(v.peers, p.name), 'danger')));
+      }), 'No VPN users yet. Add one to get a profile for their phone or laptop.')));
+};
+
 pages.test = main => {
   const zones = zoneNames();
   if (zones.length < 1) {
