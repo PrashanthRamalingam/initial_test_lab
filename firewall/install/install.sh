@@ -2,6 +2,9 @@
 # ZoneGate installer for Debian and Ubuntu.
 #   sudo sh install/install.sh            install or upgrade
 #   sudo sh install/install.sh --remove   stop and remove (keeps /var/lib/zonegate)
+#   sudo sh install/install.sh --no-os-updates
+#                                         do not switch on automatic operating
+#                                         system security updates
 set -eu
 
 APP=/opt/zonegate
@@ -39,6 +42,20 @@ rm -rf "$APP"
 mv "$APP.new" "$APP"
 chmod 700 "$DATA"
 
+# A firewall must not run an operating system with known holes, so security
+# updates for the system itself are switched on unless you opt out.
+if [ "${1:-}" != "--no-os-updates" ]; then
+    if apt-get install -y -qq unattended-upgrades >/dev/null 2>&1; then
+        cat > /etc/apt/apt.conf.d/20auto-upgrades <<'CONF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+CONF
+        echo "Automatic operating system security updates are on."
+    else
+        echo "WARNING: could not install unattended-upgrades; keep the operating system updated yourself."
+    fi
+fi
+
 for other in ufw firewalld; do
     if has_systemd && systemctl is-active --quiet "$other" 2>/dev/null; then
         echo "WARNING: $other is running. Two firewall managers on one machine conflict; disable it with: systemctl disable --now $other"
@@ -59,5 +76,5 @@ if has_systemd; then
 else
     echo
     echo "Installed. This system has no systemd, so start it yourself:"
-    echo "  cd $APP && python3 -m zonegate run"
+    echo "  sh $APP/install/launch.sh"
 fi

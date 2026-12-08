@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ZoneGate Firewall</title>
+<title>Firewall</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div id="login" class="login hidden">
   <form id="login-form" class="login-card">
-    <h1>ZoneGate</h1>
+    <h1 class="product-name">Firewall</h1>
     <p class="muted">Sign in to manage this firewall.</p>
     <label>User name<input id="login-user" autocomplete="username" value="admin" required></label>
     <label>Password<input id="login-pass" type="password" autocomplete="current-password" required></label>
@@ -23,12 +23,12 @@
 <div id="app" class="app hidden">
   <header class="topbar">
     <button id="nav-toggle" class="btn ghost nav-toggle" aria-label="Menu">&#9776;</button>
-    <div class="brand">ZoneGate <span id="host" class="muted"></span></div>
+    <div class="brand"><span class="product-name">Firewall</span> <span id="host" class="muted"></span></div>
     <span id="mode-badge" class="badge warn hidden">Dry run</span>
     <span id="role-badge" class="badge info hidden">Read-only</span>
     <div class="spacer"></div>
-    <a id="pending" class="badge warn hidden" href="#commit">Uncommitted changes</a>
-    <a class="btn primary" href="#commit">Commit</a>
+    <a id="pending" class="badge warn hidden" href="#commit">Changes not applied</a>
+    <a class="btn primary" href="#commit">Apply changes</a>
     <button id="logout" class="btn ghost">Sign out</button>
   </header>
   <div id="banner" class="banner hidden"></div>
@@ -41,18 +41,19 @@
       <a href="#dhcp">DHCP</a>
       <a href="#dns">DNS &amp; web filter</a>
       <a href="#vpn">VPN</a>
-      <div class="nav-group">Objects</div>
+      <div class="nav-group">Library</div>
       <a href="#addresses">Addresses</a>
       <a href="#services">Services</a>
-      <div class="nav-group">Policies</div>
-      <a href="#security">Security</a>
+      <div class="nav-group">Protection</div>
+      <a href="#security">Access rules</a>
       <a href="#nat">NAT</a>
       <a href="#blocklist">IP blocklist</a>
-      <a href="#test">Policy test</a>
-      <div class="nav-group">Monitor</div>
+      <a href="#test">Rule tester</a>
+      <div class="nav-group">Activity</div>
       <a href="#logs">Traffic log</a>
-      <div class="nav-group">Device</div>
-      <a href="#commit">Commit &amp; versions</a>
+      <div class="nav-group">System</div>
+      <a href="#commit">Apply &amp; history</a>
+      <a href="#updates">Updates</a>
       <a href="#settings">Settings</a>
     </nav>
     <main id="main" class="main"></main>

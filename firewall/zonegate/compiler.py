@@ -150,11 +150,11 @@ def compile_ruleset(cfg, mgmt_port=8443, store=None):
     for zone in cfg["zones"]:
         if zone["interfaces"]:
             ifs = _ifset(zone["interfaces"])
-            fwd.append('iifname %s oifname %s counter accept comment "sys:intrazone-default"' % (ifs, ifs))
+            fwd.append('iifname %s oifname %s counter accept comment "sys:same-zone-default"' % (ifs, ifs))
     fwd.append(
         _join(
-            _log("interzone-default", "deny") if system["log_default_deny"] else "",
-            'counter drop comment "sys:interzone-default"',
+            _log("cross-zone-default", "deny") if system["log_default_deny"] else "",
+            'counter drop comment "sys:cross-zone-default"',
         )
     )
 

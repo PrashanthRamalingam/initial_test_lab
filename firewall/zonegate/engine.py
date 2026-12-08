@@ -268,7 +268,7 @@ class Engine:
     def commit(self, user="system", comment="", confirm_seconds=0):
         with self.lock:
             if self.provisional:
-                raise CommitError("a provisional commit is waiting to be confirmed")
+                raise CommitError("a trial change is waiting to be confirmed")
             new = model.clone(self.candidate)
             errors, warnings = model.validate(new)
             if errors:
@@ -318,7 +318,7 @@ class Engine:
     def confirm(self, user="system"):
         with self.lock:
             if not self.provisional:
-                raise CommitError("there is no provisional commit to confirm")
+                raise CommitError("there is no trial change to confirm")
             self.provisional["timer"].cancel()
             meta = self.provisional["meta"]
             self.provisional = None
@@ -334,7 +334,7 @@ class Engine:
             try:
                 self._apply(previous)
                 self.running = previous
-                self.last_error = "The last commit was not confirmed in time and was rolled back."
+                self.last_error = "The last change was not confirmed in time and was rolled back."
             except CommitError as exc:
                 self.last_error = "Automatic rollback failed: %s" % exc
             self.audit("system", "commit-rolled-back", self.last_error)

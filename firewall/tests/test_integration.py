@@ -251,12 +251,12 @@ class LiveFirewallTest(unittest.TestCase):
         time.sleep(1.0)  # log records are delivered in small batches
         counters, logs = self.api("in", "10.1.0.1", [["GET", "/api/counters", None], ["GET", "/api/logs?limit=500", None]])
         self.assertGreaterEqual(counters[1]["counters"]["rule:web-out"]["packets"], 1)
-        self.assertGreaterEqual(counters[1]["counters"]["sys:interzone-default"]["packets"], 1)
+        self.assertGreaterEqual(counters[1]["counters"]["sys:cross-zone-default"]["packets"], 1)
         self.assertTrue(logs[1]["active"], logs[1]["error"])
         seen = {(r["rule"], r["action"], r["src"], r["dst"], r["dport"]) for r in logs[1]["records"]}
         self.assertIn(("web-out", "allow", "10.1.0.10", "203.0.113.50", 80), seen)
         self.assertIn(("reject-2222", "reject", "10.1.0.10", "203.0.113.50", 2222), seen)
-        self.assertIn(("interzone-default", "deny", "10.1.0.10", "203.0.113.50", 22), seen)
+        self.assertIn(("cross-zone-default", "deny", "10.1.0.10", "203.0.113.50", 22), seen)
         self.assertIn(("publish-web", "allow", "203.0.113.50", "10.2.0.10", 80), seen)
 
     def test_5_unconfirmed_commit_rolls_back(self):

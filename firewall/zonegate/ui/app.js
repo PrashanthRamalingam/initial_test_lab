@@ -1,6 +1,6 @@
-/* ZoneGate web interface.  Plain JavaScript, no dependencies.
- * Every edit changes the candidate configuration on the server; nothing
- * reaches the firewall until the administrator commits. */
+/* Firewall web interface.  Plain JavaScript, no dependencies.
+ * Every edit changes the draft configuration on the server; nothing reaches
+ * the firewall until the administrator applies it. */
 'use strict';
 
 const S = { csrf: '', user: '', status: {}, cand: null, running: null, counters: {}, ifaces: [], timer: null };
@@ -83,7 +83,17 @@ $('#logout').addEventListener('click', async () => { try { await api('POST', 'lo
 $('#nav-toggle').addEventListener('click', () => $('#nav').classList.toggle('open'));
 window.addEventListener('hashchange', route);
 
+async function brand() {
+  try {
+    const b = await (await fetch('/api/brand')).json();
+    S.product = b.product;
+    document.title = b.product + ' Firewall';
+    document.querySelectorAll('.product-name').forEach(el => { el.textContent = b.product; });
+  } catch (e) { /* keep the built-in name */ }
+}
+
 async function boot() {
+  await brand();
   try {
     const r = await api('GET', 'session');
     S.csrf = r.csrf; S.user = r.user; S.role = r.role;
@@ -121,7 +131,7 @@ async function refreshStatus() {
   if (left != null) {
     banner.className = 'banner';
     banner.append(
-      h('span', {}, 'The new policy is active on trial. It rolls back in ' + left + ' s unless you confirm.'),
+      h('span', {}, 'The new rules are active on trial. They roll back in ' + left + ' s unless you confirm.'),
       h('button', { class: 'btn primary small', onclick: confirmCommit }, 'Keep changes'));
   } else if (S.status.last_error) {
     banner.className = 'banner bad';
@@ -317,22 +327,22 @@ pages.dashboard = async main => {
   main.append(
     pageHead('Dashboard', 'What this firewall is enforcing right now.'),
     c.zones.length ? null : h('div', { class: 'card' }, h('h2', {}, 'This firewall is not set up yet'),
-      h('p', { class: 'muted' }, 'Right now it blocks everything passing through it. Quick setup builds a standard office policy in one step.'),
+      h('p', { class: 'muted' }, 'Right now it blocks everything passing through it. Quick setup builds a standard office rule set in one step.'),
       h('a', { class: 'btn primary', href: '#setup' }, 'Start quick setup')),
     h('div', { class: 'cards' },
       h('div', { class: 'stat' }, h('b', {}, S.status.dry_run ? 'Dry run' : 'Enforcing'), h('span', {}, 'Mode')),
       h('div', { class: 'stat' }, h('b', {}, c.zones.length), h('span', {}, 'Zones')),
-      h('div', { class: 'stat' }, h('b', {}, c.security_rules.filter(r => r.enabled).length), h('span', {}, 'Active security rules')),
+      h('div', { class: 'stat' }, h('b', {}, c.security_rules.filter(r => r.enabled).length), h('span', {}, 'Active access rules')),
       h('div', { class: 'stat' }, h('b', {}, c.nat_rules.filter(r => r.enabled).length), h('span', {}, 'Active NAT rules'))),
     (S.status.errors.length || S.status.warnings.length) ? h('div', { class: 'card' },
-      h('h2', {}, 'Candidate configuration checks'), issues(S.status.errors, S.status.warnings)) : null,
+      h('h2', {}, 'Draft configuration checks'), issues(S.status.errors, S.status.warnings)) : null,
     h('div', { class: 'card' }, h('h2', {}, 'Interfaces'),
       table(['Interface', 'State', 'Addresses', 'Zone'], S.ifaces.map(i => h('tr', {},
         h('td', { class: 'mono' }, i.name), h('td', {}, i.state || '-'),
         h('td', { class: 'mono' }, i.addresses.join(', ') || '-'),
         h('td', {}, zoneOf[i.name] ? h('span', { class: 'chip' }, zoneOf[i.name]) : h('span', { class: 'muted' }, 'none (traffic blocked)')))),
       'No network interfaces found.')),
-    h('div', { class: 'card' }, h('h2', {}, 'Busiest rules since the last commit'),
+    h('div', { class: 'card' }, h('h2', {}, 'Busiest rules since changes were last applied'),
       table(['Rule', 'Packets', 'Bytes'], top.map(([k, v]) => h('tr', {},
         h('td', {}, k.replace(/^rule:/, '').replace(/^sys:/, 'built-in: ')),
         h('td', { class: 'num' }, fmt(v.packets)), h('td', { class: 'num' }, fmt(v.bytes)))),
@@ -363,7 +373,7 @@ pages.setup = main => {
       note.textContent = 'To hand out addresses, the office interface first needs an address with a /24 or larger network, for example 192.168.10.1/24.';
       return;
     }
-    if (S.cand.zones.length && !confirm('This replaces the zones, rules and services in your uncommitted configuration. Continue?')) return;
+    if (S.cand.zones.length && !confirm('This replaces the zones, rules and services in your draft configuration. Continue?')) return;
     const c = S.cand;
     c.zones = [{ name: 'outside', interfaces: [wan.value], description: 'Internet' },
                { name: 'inside', interfaces: [lan.value], description: 'Office network' }];
@@ -376,7 +386,7 @@ pages.setup = main => {
     c.dns.enabled = dns.checked;
     c.dns.zones = dns.checked ? ['inside'] : [];
     if (lock.checked) c.system.mgmt.allow_zones = ['inside'];
-    saveCand().then(() => { toast('Configuration built. Review it, then commit.'); location.hash = '#commit'; });
+    saveCand().then(() => { toast('Configuration built. Review it, then apply it.'); location.hash = '#commit'; });
   };
   const check = (el, text) => h('label', { class: 'check wide' }, el, text);
   main.append(
@@ -388,7 +398,7 @@ pages.setup = main => {
         check(dns, 'Resolve names for office devices (DNS), ready for the web filter'),
         check(lock, 'Only allow this management page from the office network')),
       note,
-      h('p', { class: 'muted' }, 'This creates two zones (inside and outside), lets the office reach the internet, hides office addresses behind the firewall, and blocks everything coming in from the internet. Nothing changes until you commit.'),
+      h('p', { class: 'muted' }, 'This creates two zones (inside and outside), lets the office reach the internet, hides office addresses behind the firewall, and blocks everything coming in from the internet. Nothing changes until you apply it.'),
       h('button', { class: 'btn primary', onclick: build }, 'Build configuration')));
 };
 
@@ -407,7 +417,7 @@ pages.zones = main => {
     upsert(list, z && z.name, v);
   });
   main.append(
-    pageHead('Zones', 'A zone groups interfaces that share a trust level. Policies are written between zones.',
+    pageHead('Zones', 'A zone groups interfaces that share a trust level. Rules are written between zones.',
       h('button', { class: 'btn primary', onclick: () => edit(null) }, 'Add zone')),
     h('div', { class: 'card' }, table(['Name', 'Interfaces', 'Description', ''], list.map(z => h('tr', {},
       h('td', {}, h('b', {}, z.name)), h('td', {}, z.interfaces.length ? chips(z.interfaces) : h('span', { class: 'muted' }, 'none')),
@@ -479,7 +489,7 @@ pages.security = async main => {
   const list = S.cand.security_rules;
   let counters = {};
   try { counters = (await api('GET', 'counters')).counters; } catch (e) {}
-  const edit = (r, clone) => openForm(r && !clone ? 'Edit security rule' : 'New security rule', [
+  const edit = (r, clone) => openForm(r && !clone ? 'Edit access rule' : 'New access rule', [
     { key: 'name', label: 'Name' },
     { key: 'action', label: 'Action', type: 'select', options: [
       { value: 'allow', label: 'Allow' }, { value: 'deny', label: 'Deny (drop silently)' }, { value: 'reject', label: 'Reject (refuse immediately)' }] },
@@ -516,10 +526,10 @@ pages.security = async main => {
   const sys = (name, from, to, action, key) => h('tr', { class: 'system' },
     h('td', {}), h('td', {}, name), h('td', {}, from), h('td', {}, to), h('td', {}, 'any'), h('td', {}, 'any'), h('td', {}, 'any'),
     h('td', {}, actionBadge(action)), h('td', { class: 'num' }, counters[key] ? fmt(counters[key].packets) : '-'), h('td', {}));
-  rows.push(sys('intrazone-default', 'same zone', 'same zone', 'allow', 'sys:intrazone-default'),
-            sys('interzone-default', 'any', 'any other zone', 'deny', 'sys:interzone-default'));
+  rows.push(sys('same-zone-default', 'same zone', 'same zone', 'allow', 'sys:same-zone-default'),
+            sys('cross-zone-default', 'any', 'any other zone', 'deny', 'sys:cross-zone-default'));
   main.append(
-    pageHead('Security policy', 'Rules are checked from the top; the first match decides. Replies to allowed connections pass automatically.',
+    pageHead('Access rules', 'Rules are checked from the top; the first match decides. Replies to allowed connections pass automatically.',
       h('button', { class: 'btn primary', onclick: () => edit(null) }, 'Add rule')),
     h('div', { class: 'card' }, table(['#', 'Name', 'From', 'To', 'Source', 'Destination', 'Service', 'Action', 'Hits', ''], rows)));
 };
@@ -563,7 +573,7 @@ pages.nat = main => {
     return t.address + (t.port ? ':' + t.port : '');
   };
   main.append(
-    pageHead('NAT policy', 'Address translation. Checked from the top; the first match decides.',
+    pageHead('NAT rules', 'Address translation. Checked from the top; the first match decides.',
       h('button', { class: 'btn primary', onclick: () => edit(null) }, 'Add NAT rule')),
     h('div', { class: 'card' }, table(['#', 'Name', 'Type', 'From', 'To', 'Source', 'Destination', 'Service', 'Translate to', ''],
       list.map((r, i) => h('tr', { class: r.enabled ? '' : 'off' },
@@ -590,7 +600,7 @@ async function feedCard(kind, title) {
   const rows = data.feeds.filter(f => f.kind === kind);
   const update = async () => { try { await api('POST', 'feeds/update'); toast('Downloading lists in the background...'); } catch (e) { fail(e); } };
   return h('div', { class: 'card' }, h('h2', {}, title),
-    h('p', { class: 'muted' }, 'Lists in the running configuration. They are downloaded once a day; a committed change to the lists downloads within 15 minutes.'),
+    h('p', { class: 'muted' }, 'Lists in the live configuration. They are downloaded once a day; after you apply a change to the lists, the download follows within 15 minutes.'),
     table(['List', 'Entries', 'Last downloaded', 'Problem'], rows.map(f => h('tr', {},
       h('td', {}, h('b', {}, f.name), h('div', { class: 'hint' }, f.url)), h('td', { class: 'num' }, fmt(f.entries)),
       h('td', {}, when(f.updated)), h('td', { class: 'error-text' }, f.error))), 'No lists are active.'),
@@ -603,7 +613,7 @@ async function catalogCard(kind, feeds, enable) {
   try { catalog = (await api('GET', 'feeds/catalog')).catalog.filter(c => c.kind === kind); } catch (e) {}
   const add = c => { feeds.push({ name: c.name, url: c.url, enabled: true }); enable(); saveCand(); };
   return h('div', { class: 'card' }, h('h2', {}, 'Free lists'),
-    h('p', { class: 'muted' }, 'Maintained by security researchers and updated on this firewall every day, at no cost. Adding one also switches this feature on. Commit to start using it.'),
+    h('p', { class: 'muted' }, 'Maintained by security researchers and updated on this firewall every day, at no cost. Adding one also switches this feature on. Apply changes to start using it.'),
     table(['Blocks', 'Published by', 'Licence', ''], catalog.map(c => h('tr', {},
       h('td', {}, h('b', {}, c.title)), h('td', {}, c.publisher),
       h('td', {}, h('span', { class: 'badge ' + (c.commercial === 'yes' ? 'ok' : 'warn') }, c.commercial === 'yes' ? 'OK to sell with' : 'Check terms'),
@@ -681,7 +691,7 @@ pages.dns = async main => {
       kv([['Zones', d.zones.length ? chips(d.zones) : 'none'], ['Upstream servers', chips(d.upstream)], ['Local names', d.records.length]]),
       h('button', { class: 'btn', onclick: editDns }, 'Edit')),
     h('div', { class: 'card' }, h('h2', {}, 'Web filter ', onOff(f.enabled)),
-      h('p', { class: 'muted' }, 'Devices that use this firewall for DNS get no address for a blocked domain, so the site does not load. Devices using another DNS server bypass it; block outbound DNS in the security policy to prevent that.'),
+      h('p', { class: 'muted' }, 'Devices that use this firewall for DNS get no address for a blocked domain, so the site does not load. Devices using another DNS server bypass it; block outbound DNS with an access rule to prevent that.'),
       kv([['Always block', f.block.length + ' domains'], ['Never block', f.allow.length + ' domains'], ['Downloaded lists', f.feeds.length ? chips(f.feeds.map(x => x.name)) : 'none']]),
       h('button', { class: 'btn', onclick: editFilter }, 'Edit')),
     await catalogCard('domains', f.feeds, () => { f.enabled = true; }),
@@ -742,7 +752,7 @@ pages.vpn = async main => {
       const save = () => h('a', { href: URL.createObjectURL(new Blob([r.profile], { type: 'text/plain' })), download: r.name + '.conf' }).click();
       dlg.replaceChildren(h('form', { method: 'dialog' }, h('h2', {}, 'VPN profile for ' + r.name),
         h('p', {}, 'Scan this with the WireGuard app on a phone, or download the file for a computer. ',
-          h('b', {}, 'It is shown only once'), ' and the user can connect after you commit.'),
+          h('b', {}, 'It is shown only once'), ' and the user can connect after you apply changes.'),
         r.qr ? h('img', { class: 'qr', alt: 'QR code of the VPN profile', src: 'data:image/svg+xml;base64,' + btoa(r.qr) })
              : h('p', { class: 'muted' }, 'Install the qrencode package on the firewall to get a QR code here.'),
         h('pre', { class: 'mono' }, r.profile),
@@ -761,7 +771,7 @@ pages.vpn = async main => {
           ['Sent through the VPN', chips(v.client_routes)], ['Interface', h('span', { class: 'mono' }, v.interface)],
           ['Firewall public key', h('span', { class: 'mono' }, live.public_key || '-')]]),
       zoned ? null : h('ul', { class: 'issues' }, h('li', { class: 'wrn' }, 'Add the interface "' + v.interface +
-        '" to a zone (for example a new zone called vpn), then write security rules from that zone. Until then VPN users can connect but reach nothing.')),
+        '" to a zone (for example a new zone called vpn), then write access rules from that zone. Until then VPN users can connect but reach nothing.')),
       h('p', {}), h('button', { class: 'btn', onclick: editSettings }, 'Edit')),
     h('div', { class: 'card' }, h('h2', {}, 'Users'),
       table(['Name', 'VPN address', 'Last connected', 'Connects from', 'Received / sent', 'Status', ''], v.peers.map(p => {
@@ -777,7 +787,7 @@ pages.vpn = async main => {
 pages.test = main => {
   const zones = zoneNames();
   if (zones.length < 1) {
-    main.append(pageHead('Policy test', 'See which rule a connection would hit.'), h('div', { class: 'card empty' }, 'Create zones first.'));
+    main.append(pageHead('Rule tester', 'See which rule a connection would hit.'), h('div', { class: 'card empty' }, 'Create zones first.'));
     return;
   }
   const f = {
@@ -786,7 +796,7 @@ pages.test = main => {
     source: h('input', { placeholder: '10.1.0.10' }), destination: h('input', { placeholder: '203.0.113.50' }),
     protocol: h('select', {}, ['tcp', 'udp', 'icmp'].map(p => h('option', {}, p))),
     port: h('input', { type: 'number', value: 443, min: 0, max: 65535 }),
-    which: h('select', {}, h('option', { value: 'candidate' }, 'Candidate (your edits)'), h('option', { value: 'running' }, 'Running (live policy)')),
+    which: h('select', {}, h('option', { value: 'candidate' }, 'Draft (your edits)'), h('option', { value: 'running' }, 'Live (in effect now)')),
   };
   const out = h('div', {});
   const run = async ev => {
@@ -801,7 +811,7 @@ pages.test = main => {
   };
   const lab = (t, el) => h('label', {}, t, el);
   main.append(
-    pageHead('Policy test', 'Describe a connection and see which NAT and security rules it would hit, before you commit.'),
+    pageHead('Rule tester', 'Describe a connection and see which NAT and access rules it would hit, before you apply anything.'),
     h('form', { class: 'card', onsubmit: run },
       h('div', { class: 'form-grid' }, lab('From zone', f.from), lab('To zone', f.to), lab('Source IP', f.source),
         lab('Destination IP', f.destination), lab('Protocol', f.protocol), lab('Destination port', f.port), lab('Test against', f.which)),
@@ -840,42 +850,96 @@ pages.commit = async main => {
   const trial = h('select', {},
     h('option', { value: 60 }, 'Trial for 60 seconds, then ask me to keep it (safest)'),
     h('option', { value: 300 }, 'Trial for 5 minutes'),
-    h('option', { value: 0 }, 'Commit permanently right away'));
+    h('option', { value: 0 }, 'Apply permanently right away'));
   const blocked = S.status.errors.length > 0 || S.status.provisional_seconds_left != null;
   const doCommit = async () => {
     try {
       const r = await api('POST', 'commit', { comment: comment.value, confirm_seconds: Number(trial.value) });
-      toast(r.provisional ? 'Policy is live on trial. Confirm to keep it.' : 'Committed');
+      toast(r.provisional ? 'The rules are live on trial. Confirm to keep them.' : 'Applied');
       await reload(); route();
     } catch (e) { fail(e); }
   };
   const kinds = { added: 'ok', removed: 'bad', changed: 'info', reordered: 'warn' };
   main.append(
-    pageHead('Commit & versions', 'Edits stay in the candidate configuration until you commit them to the firewall.',
+    pageHead('Apply & history', 'Edits stay in a draft until you apply them to the firewall.',
       h('button', { class: 'btn', disabled: !S.status.pending, onclick: async () => {
-        if (!confirm('Discard all uncommitted changes?')) return;
+        if (!confirm('Discard all draft changes?')) return;
         try { await api('POST', 'revert'); await reload(); route(); } catch (e) { fail(e); } } }, 'Discard changes')),
     issues(S.status.errors, S.status.warnings) && h('div', { class: 'card' }, h('h2', {}, 'Checks'), issues(S.status.errors, S.status.warnings)),
     h('div', { class: 'card' }, h('h2', {}, 'Pending changes'),
       diff.changes.length ? h('div', {}, diff.changes.map(c => h('div', {}, h('span', { class: 'badge ' + kinds[c.kind] }, c.kind), ' ', c.what, c.name ? ' ' : '', h('b', {}, c.name))))
-        : h('p', { class: 'muted' }, 'The candidate matches the running configuration.'),
+        : h('p', { class: 'muted' }, 'The draft matches the live configuration.'),
       diff.nft ? h('details', {}, h('summary', {}, 'Show the exact kernel rule changes'),
         h('pre', { class: 'mono' }, diff.nft.split('\n').map(l => h('div', { class: l.startsWith('+') ? 'diff-add' : l.startsWith('-') ? 'diff-del' : '' }, l || ' ')))) : null),
-    h('div', { class: 'card' }, h('h2', {}, 'Commit'),
+    h('div', { class: 'card' }, h('h2', {}, 'Apply changes'),
       h('div', { class: 'form-grid' }, h('label', {}, 'Comment', comment), h('label', {}, 'How to apply', trial)),
-      h('p', { class: 'hint' }, 'A trial commit protects you from locking yourself out: if this page cannot reach the firewall to confirm, the previous policy returns by itself.'),
-      h('button', { class: 'btn primary', disabled: blocked || !S.status.pending, onclick: doCommit }, 'Commit to firewall')),
+      h('p', { class: 'hint' }, 'Applying on trial protects you from locking yourself out: if this page cannot reach the firewall to confirm, the previous rules return by themselves.'),
+      h('button', { class: 'btn primary', disabled: blocked || !S.status.pending, onclick: doCommit }, 'Apply to firewall')),
     h('div', { class: 'card' }, h('h2', {}, 'Saved versions'),
       table(['#', 'When', 'By', 'Comment', ''], versions.versions.map(v => h('tr', {},
         h('td', { class: 'num' }, v.id), h('td', {}, new Date(v.time * 1000).toLocaleString()), h('td', {}, v.user), h('td', {}, v.comment),
-        rowActions(sbtn('Load into candidate', async () => {
-          try { await api('POST', 'versions/load', { id: v.id }); toast('Loaded. Review and commit to apply.'); await reload(); route(); } catch (e) { fail(e); } })))),
-      'No commits yet.')));
+        rowActions(sbtn('Load into draft', async () => {
+          try { await api('POST', 'versions/load', { id: v.id }); toast('Loaded into the draft. Review it, then apply.'); await reload(); route(); } catch (e) { fail(e); } })))),
+      'Nothing has been applied yet.')));
+};
+
+/* Updates: the software itself, plus the daily threat lists. */
+pages.updates = async main => {
+  let u = null, problem = '';
+  try { u = await api('GET', 'update'); } catch (e) { problem = e.message; }
+  const lists = (await api('GET', 'feeds').catch(() => ({ feeds: [] }))).feeds || [];
+  const up = S.cand.system.updates;
+  const admin = S.role !== 'readonly';
+  const act = (path, done) => async ev => {
+    ev.target.disabled = true;
+    try {
+      const r = await api('POST', path);
+      toast(done(r));
+      if (r.restarting) { setTimeout(() => location.reload(), 8000); return; }
+    } catch (e) { fail(e); }
+    route();
+  };
+  const edit = () => openForm('Automatic updates', [
+    { key: 'auto_check', label: 'Look for a new version every day', type: 'check', wide: true },
+    { key: 'auto_install', label: 'Install new versions automatically', type: 'check', wide: true },
+    { key: 'hour', label: 'Install at this hour (0-23)', type: 'number', hint: 'Pick a quiet time. Connections stay up; the web interface restarts.' },
+  ], up, v => {
+    const hour = Number(v.hour);
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) return 'Hour must be between 0 and 23.';
+    Object.assign(up, { auto_check: v.auto_check, auto_install: v.auto_install, hour });
+  });
+  main.append(pageHead('Updates', 'Keep the firewall software and its threat lists current.'));
+  if (!u) {
+    main.append(h('div', { class: 'card' }, h('h2', {}, 'Software'), h('p', { class: 'muted' }, problem)));
+  } else {
+    const a = u.available;
+    main.append(h('div', { class: 'card' }, h('h2', {}, 'Software ',
+        h('span', { class: 'badge ' + (a ? 'warn' : 'ok') }, a ? 'Version ' + a.version + ' available' : 'Up to date')),
+      kv([['Installed version', u.version],
+        ['Update source', u.configured ? u.source : 'Not set. The vendor adds the update address and signing key before shipping.'],
+        ['Last checked', when(u.checked)],
+        ['Automatic', (up.auto_check ? 'checks daily' : 'no daily check') + (up.auto_install ? ', installs at ' + up.hour + ':00' : ', installs only when you press Install')]]),
+      a && h('p', {}, h('b', {}, 'What is new in ' + a.version + ': '), a.notes || 'No notes were published.'),
+      u.error && h('p', { class: 'error-text' }, u.error),
+      h('p', { class: 'muted' }, 'An update is installed only if it carries the vendor\'s signature and passes a self-test. The previous version is kept and returns by itself if the new one does not start.'),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn', disabled: !admin || !u.configured, onclick: act('update/check', r => (r.available ? 'Version ' + r.available.version + ' is available' : 'This is the newest version')) }, 'Check now'),
+        h('button', { class: 'btn primary', disabled: !admin || !a, onclick: act('update/install', r => 'Version ' + r.installed + ' installed. Restarting...') }, 'Install'),
+        h('button', { class: 'btn', disabled: !admin, onclick: edit }, 'Automatic updates'))),
+      h('div', { class: 'card' }, h('h2', {}, 'Update history'),
+        table(['When', 'Event', 'Detail'], u.history.map(x => h('tr', {},
+          h('td', {}, when(x.time)), h('td', {}, x.event), h('td', {}, x.detail))), 'No updates have been installed.')));
+  }
+  main.append(h('div', { class: 'card' }, h('h2', {}, 'Threat lists'),
+    h('p', { class: 'muted' }, 'Downloaded every day without any action from you. Add lists on the IP blocklist and DNS & web filter pages.'),
+    table(['List', 'Entries', 'Last download', ''], lists.map(f => h('tr', {},
+      h('td', {}, f.name), h('td', { class: 'num' }, fmt(f.entries)), h('td', {}, when(f.updated)),
+      h('td', { class: 'error-text' }, f.error))), 'No lists are switched on.')));
 };
 
 pages.settings = async main => {
   const sys = S.cand.system, m = sys.mgmt;
-  const editSys = () => openForm('Device settings', [
+  const editSys = () => openForm('System settings', [
     { key: 'hostname', label: 'Host name' },
     { key: 'log_default_deny', label: 'Log traffic blocked by the default deny rule', type: 'check' },
     { key: 'allow_zones', label: 'Zones that may reach this management interface', type: 'tokens', wide: true, options: ['any', ...zoneNames()],
@@ -897,7 +961,7 @@ pages.settings = async main => {
   const file = h('input', { type: 'file', accept: '.json,application/json' });
   file.addEventListener('change', async () => {
     if (!file.files[0]) return;
-    try { S.cand = JSON.parse(await file.files[0].text()); await saveCand(); toast('Imported into the candidate. Review and commit.'); }
+    try { S.cand = JSON.parse(await file.files[0].text()); await saveCand(); toast('Imported into the draft. Review it, then apply.'); }
     catch (e) { toast('That file is not a valid configuration.', true); }
   });
   const exportCfg = () => {
@@ -965,8 +1029,8 @@ pages.settings = async main => {
       h('p', {}), h('button', { class: 'btn', onclick: () => accountForm(null) }, 'Add account'));
   }
   main.append(
-    pageHead('Settings', 'Device identity, management access and backups.'),
-    h('div', { class: 'card' }, h('h2', {}, 'Device and management access'),
+    pageHead('Settings', 'Firewall name, management access and backups.'),
+    h('div', { class: 'card' }, h('h2', {}, 'Name and management access'),
       h('p', {}, 'Host name: ', h('b', {}, sys.hostname)),
       h('p', {}, 'Management allowed from zones: ', chips(m.allow_zones), ' sources: ', chips(m.allow_sources)),
       h('p', { class: 'muted' }, (m.ssh ? 'SSH allowed. ' : 'SSH blocked. ') + (m.ping ? 'Ping answered.' : 'Ping ignored.')),
@@ -976,10 +1040,10 @@ pages.settings = async main => {
       h('p', {}), h('button', { class: 'btn', type: 'submit' }, 'Change password')),
     twoFactor, adminsCard,
     h('div', { class: 'card' }, h('h2', {}, 'Backup and restore'),
-      h('div', { class: 'row' }, h('button', { class: 'btn', onclick: exportCfg }, 'Download running configuration'),
-        h('label', {}, 'Import a configuration into the candidate', file))),
+      h('div', { class: 'row' }, h('button', { class: 'btn', onclick: exportCfg }, 'Download live configuration'),
+        h('label', {}, 'Import a configuration into the draft', file))),
     h('div', { class: 'card' }, h('h2', {}, 'Live kernel ruleset'),
-      h('p', { class: 'muted' }, 'The nftables rules generated from the running configuration.'),
+      h('p', { class: 'muted' }, 'The nftables rules generated from the live configuration.'),
       h('pre', { class: 'mono' }, ruleset || 'Not available.')));
 };
 

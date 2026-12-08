@@ -8,7 +8,7 @@ import shutil
 import signal
 import sys
 
-from . import __version__, model
+from . import __version__, model, vendor
 from .auth import Auth, password_problem
 from .compiler import LOG_GROUP, compile_ruleset
 from .engine import DryRunBackend, Engine, NftBackend
@@ -16,6 +16,7 @@ from .feeds import FeedStore
 from .nflog import TrafficLog
 from .server import build_server, ensure_certificate
 from .services import NoServices, ServiceManager
+from .updater import Updater
 
 
 def cmd_run(args):
@@ -27,7 +28,7 @@ def cmd_run(args):
         backend = DryRunBackend()
     else:
         if os.geteuid() != 0:
-            sys.exit("ZoneGate must run as root to manage the firewall (or use --dry-run).")
+            sys.exit("The firewall manager must run as root to manage the firewall (or use --dry-run).")
         if not shutil.which("nft"):
             sys.exit("The 'nft' command was not found. Install nftables (or use --dry-run).")
         backend = NftBackend()
@@ -72,16 +73,31 @@ def cmd_run(args):
             except Exception as exc:
                 sys.exit("Could not create a TLS certificate (%s). Pass --cert/--key or --insecure-http." % exc)
 
-    httpd = build_server(engine, auth, traffic, host, port, cert, key)
+    def restart():
+        # Replace this process with the newly installed version.
+        try:
+            httpd.server_close()
+        finally:
+            os.execv(sys.executable, [sys.executable, "-m", "zonegate"] + sys.argv[1:])
+
+    app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    updater = Updater(app_dir, args.data, restart=None if args.dry_run else restart)
+    httpd = build_server(engine, auth, traffic, host, port, cert, key, updater)
+    updater.started_ok()
+    if not args.dry_run:
+        import threading
+        threading.Thread(target=updater.loop, daemon=True, args=(
+            lambda: engine.running["system"]["updates"],
+            lambda: engine.status().get("provisional_seconds_left") is None)).start()
     scheme = "https" if cert else "http"
-    print("ZoneGate %s%s" % (__version__, "  [DRY RUN - no rules are loaded]" if args.dry_run else ""), flush=True)
+    print("%s %s%s" % (vendor.product(), __version__, "  [DRY RUN - no rules are loaded]" if args.dry_run else ""), flush=True)
     print("Web interface: %s://%s:%d/" % (scheme, host, port), flush=True)
     if first_password:
         print("First start: sign in as 'admin' with password: %s" % first_password, flush=True)
         print("Change it under Settings after signing in.", flush=True)
 
     # The ruleset is deliberately left loaded on exit: if the management
-    # process stops, the firewall keeps enforcing the last committed policy.
+    # process stops, the firewall keeps enforcing the last applied rules.
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
         httpd.serve_forever()
@@ -120,13 +136,36 @@ def cmd_compile(args):
     sys.stdout.write(text)
 
 
+def cmd_selftest(args):
+    """Prove that this copy of the program is complete and works.  An update
+    is only installed after its own self-test has passed."""
+    import importlib
+    for name in ("auth", "compiler", "ed25519", "engine", "feeds", "matcher", "model", "nflog", "server",
+                 "services", "updater", "vendor", "vpn"):
+        importlib.import_module("zonegate." + name)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for name in ("index.html", "app.js", "style.css"):
+        if os.path.getsize(os.path.join(here, "ui", name)) < 100:
+            sys.exit("interface file %s is damaged" % name)
+    cfg = model.normalize(model.default_config())
+    errors, _ = model.validate(cfg)
+    if errors:
+        sys.exit("the default configuration is not valid")
+    text, _ = compile_ruleset(cfg, 8443)
+    if "table inet" not in text:
+        sys.exit("the rule compiler produced nothing")
+    if args.expect and args.expect != __version__:
+        sys.exit("version is %s, expected %s" % (__version__, args.expect))
+    print("self-test passed: %s %s" % (vendor.product(), __version__))
+
+
 def cmd_flush(args):
     ok, msg = NftBackend().flush()
     print("Firewall table removed; this machine is no longer filtering." if ok else "Nothing removed: %s" % msg)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="zonegate", description="ZoneGate firewall %s" % __version__)
+    parser = argparse.ArgumentParser(prog="zonegate", description="%s firewall %s" % (vendor.product(), __version__))
     parser.add_argument("--data", default="/var/lib/zonegate", help="state directory (default: %(default)s)")
     sub = parser.add_subparsers(dest="command")
 
@@ -146,6 +185,10 @@ def main(argv=None):
     comp.add_argument("file")
     comp.add_argument("--mgmt-port", type=int, default=8443)
     comp.set_defaults(func=cmd_compile)
+
+    selftest = sub.add_parser("selftest", help="check that this installation is complete and working")
+    selftest.add_argument("--expect", help="fail unless this is the given version")
+    selftest.set_defaults(func=cmd_selftest)
 
     flush = sub.add_parser("flush", help="remove the firewall table from the kernel")
     flush.set_defaults(func=cmd_flush)

@@ -117,7 +117,7 @@ class CompilerTests(unittest.TestCase):
         self.assertIn('iifname { "in0" } tcp dport { 8443, 22 } counter accept comment "sys:management"', text)
         self.assertIn("policy drop", text)
         self.assertLess(text.index("rule:web-out"), text.index("rule:publish-web"))
-        self.assertLess(text.index("rule:publish-web"), text.index("sys:interzone-default"))
+        self.assertLess(text.index("rule:publish-web"), text.index("sys:cross-zone-default"))
 
     def test_disabled_and_unzoned_rules_are_left_out(self):
         cfg = sample()
@@ -290,12 +290,12 @@ class MatcherTests(unittest.TestCase):
         self.assertTrue(any("Source NAT: rule 'internet'" in s for s in r["steps"]))
 
     def test_default_deny(self):
-        self.assertEqual(self.run_trace(port=22)["rule"], "interzone-default")
+        self.assertEqual(self.run_trace(port=22)["rule"], "cross-zone-default")
         self.assertEqual(self.run_trace(source="10.9.9.9")["verdict"], "deny")
 
-    def test_intrazone_default_allow(self):
+    def test_same_zone_default_allow(self):
         r = self.run_trace(to="inside", destination="10.1.0.20", port=22)
-        self.assertEqual((r["verdict"], r["rule"]), ("allow", "intrazone-default"))
+        self.assertEqual((r["verdict"], r["rule"]), ("allow", "same-zone-default"))
 
     def test_destination_nat_then_policy(self):
         r = self.run_trace(**{"from": "outside", "to": "dmz", "source": "198.51.100.7",
@@ -555,7 +555,9 @@ class ApiTests(unittest.TestCase):
     def test_static_and_headers(self):
         with urllib.request.urlopen(self.base + "/", timeout=5) as res:
             self.assertIn("default-src 'self'", res.headers["Content-Security-Policy"])
-            self.assertIn(b"ZoneGate", res.read())
+            self.assertIn(b"product-name", res.read())
+        status, data, _ = self.call("GET", "/api/brand")
+        self.assertEqual((status, data["product"]), (200, "ZoneGate"))
         self.assertEqual(self.call("GET", "/../../etc/passwd")[0], 404)
         self.assertEqual(self.call("GET", "/api/nope")[0], 401)
 

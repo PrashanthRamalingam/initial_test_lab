@@ -38,6 +38,7 @@ def default_config():
                 "ssh": True,
                 "ping": True,
             },
+            "updates": {"auto_check": True, "auto_install": False, "hour": 3},
         },
         "zones": [],
         "addresses": [],
@@ -126,6 +127,7 @@ def normalize(cfg):
 
     system = cfg.get("system") if isinstance(cfg.get("system"), dict) else {}
     mgmt = system.get("mgmt") if isinstance(system.get("mgmt"), dict) else {}
+    updates = system.get("updates") if isinstance(system.get("updates"), dict) else {}
     out["system"] = {
         "hostname": str(system.get("hostname", base["system"]["hostname"]))[:63],
         "log_default_deny": bool(system.get("log_default_deny", True)),
@@ -134,6 +136,11 @@ def normalize(cfg):
             "allow_sources": _as_list(mgmt.get("allow_sources", ["any"])) or ["any"],
             "ssh": bool(mgmt.get("ssh", True)),
             "ping": bool(mgmt.get("ping", True)),
+        },
+        "updates": {
+            "auto_check": bool(updates.get("auto_check", True)),
+            "auto_install": bool(updates.get("auto_install", False)),
+            "hour": min(23, max(0, _int(updates.get("hour", 3), 3))),
         },
     }
 
@@ -681,7 +688,7 @@ def validate(cfg):
     if "any" not in mgmt["allow_zones"]:
         try:
             if not res.zone_ifaces(mgmt["allow_zones"]):
-                err("management access", "the allowed zones have no interfaces; committing would lock you out")
+                err("management access", "the allowed zones have no interfaces; applying this would lock you out")
         except ConfigError:
             pass
     elif "any" in mgmt["allow_sources"]:

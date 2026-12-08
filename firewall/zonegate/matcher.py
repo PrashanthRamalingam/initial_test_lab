@@ -91,14 +91,14 @@ def trace(cfg, packet):
             and _svc_ok(res.services(rule["service"]), proto, port)
         ):
             verdict, matched = rule["action"], rule["name"]
-            steps.append("Security policy: rule '%s' matched, action %s" % (matched, verdict))
+            steps.append("Access rules: rule '%s' matched, action %s" % (matched, verdict))
             break
     if verdict is None:
         if from_zone == to_zone:
-            verdict, matched = "allow", "intrazone-default"
+            verdict, matched = "allow", "same-zone-default"
         else:
-            verdict, matched = "deny", "interzone-default"
-        steps.append("Security policy: no rule matched, %s applies (%s)" % (matched, verdict))
+            verdict, matched = "deny", "cross-zone-default"
+        steps.append("Access rules: no rule matched, %s applies (%s)" % (matched, verdict))
 
     # 3. source NAT
     if verdict == "allow":

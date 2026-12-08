@@ -8,7 +8,7 @@ import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, model
+from . import __version__, model, vendor
 from .auth import password_problem, totp_uri
 from .engine import CommitError
 from .matcher import trace
@@ -58,7 +58,7 @@ def system_interfaces():
             return []
 
 
-def make_handler(engine, auth, traffic, secure):
+def make_handler(engine, auth, traffic, secure, updater=None):
     import threading
 
     feed_job = {"running": False}
@@ -79,7 +79,7 @@ def make_handler(engine, auth, traffic, secure):
         return True
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "ZoneGate"
+        server_version = "firewall"
         sys_version = ""
         protocol_version = "HTTP/1.1"
 
@@ -195,6 +195,8 @@ def make_handler(engine, auth, traffic, secure):
                 self._json(200, {"user": sess["user"], "role": sess["role"], "csrf": sess["csrf"]},
                            {"Set-Cookie": self._cookie(token, 8 * 3600)})
                 return None
+            if key == ("GET", "brand"):
+                return {"product": vendor.product()}
             if key == ("POST", "logout"):
                 auth.logout(self._token())
                 self._json(200, {"ok": True}, {"Set-Cookie": self._cookie("", 0)})
@@ -215,7 +217,7 @@ def make_handler(engine, auth, traffic, secure):
                         "two_factor": any(a["name"] == user and a["two_factor"] for a in auth.list())}
             if key == ("POST", "account/two-factor/begin"):
                 secret = auth.totp_begin(self._token())
-                uri = totp_uri(user, secret, engine.running["system"]["hostname"])
+                uri = totp_uri(user, secret, "%s %s" % (vendor.product(), engine.running["system"]["hostname"]))
                 return {"secret": secret, "uri": uri, "qr": vpnlib.qr_svg(uri)}
             if key == ("POST", "account/two-factor/enable"):
                 problem = auth.totp_enable(self._token(), self._body().get("code", ""))
@@ -255,6 +257,29 @@ def make_handler(engine, auth, traffic, secure):
                 status["services"] = engine.services.status()
                 status["version"] = __version__
                 return status
+            if route.startswith("update"):
+                from .updater import UpdateError
+                if updater is None:
+                    raise ApiError(400, "software updates are not available in this mode")
+                if key == ("GET", "update"):
+                    return updater.state()
+                if not is_admin:
+                    raise ApiError(403, "only administrators can update the software")
+                try:
+                    if key == ("POST", "update/check"):
+                        return updater.check()
+                    if key == ("POST", "update/install"):
+                        if engine.status().get("provisional_seconds_left") is not None:
+                            raise ApiError(400, "confirm or wait out the trial change first")
+                        if updater.restart is None:
+                            raise ApiError(400, "updates cannot be installed in dry-run mode")
+                        result = updater.install()
+                        engine.audit(user, "update-installed", result["installed"])
+                        return result
+                except UpdateError as exc:
+                    engine.audit(user, route.replace("/", "-") + "-failed", str(exc))
+                    raise ApiError(400, str(exc))
+                raise ApiError(404, "no such API call")
             if key == ("GET", "config"):
                 which = (query.get("which") or ["candidate"])[0]
                 return engine.running if which == "running" else engine.candidate
@@ -380,8 +405,8 @@ def ensure_certificate(data_dir):
     return cert, key
 
 
-def build_server(engine, auth, traffic, host, port, cert=None, key=None):
-    handler = make_handler(engine, auth, traffic, secure=bool(cert))
+def build_server(engine, auth, traffic, host, port, cert=None, key=None, updater=None):
+    handler = make_handler(engine, auth, traffic, secure=bool(cert), updater=updater)
     httpd = ThreadingHTTPServer((host, port), handler)
     httpd.daemon_threads = True
     if cert:

@@ -41,7 +41,7 @@ def totp_match(secret_b32, code, now=None):
     return None
 
 
-def totp_uri(user, secret_b32, issuer="ZoneGate"):
+def totp_uri(user, secret_b32, issuer="Firewall"):
     return "otpauth://totp/%s:%s?secret=%s&issuer=%s" % (quote(issuer), quote(user), secret_b32, quote(issuer))
 
 

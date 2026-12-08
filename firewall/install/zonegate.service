@@ -1,13 +1,14 @@
 [Unit]
-Description=ZoneGate firewall manager
+Description=Firewall manager
 After=network-pre.target
 Wants=network-pre.target
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/zonegate
-ExecStart=/usr/bin/python3 -m zonegate --data /var/lib/zonegate run --listen 0.0.0.0:8443
-Restart=on-failure
+# The launcher restores the previous version if a software update will not start.
+ExecStart=/bin/sh /opt/zonegate/install/launch.sh --listen 0.0.0.0:8443
+Restart=always
 RestartSec=2
 
 [Install]
