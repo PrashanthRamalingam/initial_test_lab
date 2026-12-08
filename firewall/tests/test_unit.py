@@ -203,6 +203,20 @@ class ServicesTests(unittest.TestCase):
         cfg["blocklist"]["enabled"] = False
         self.assertNotIn("zg_block", compile_ruleset(cfg, 8443, self.store)[0])
 
+    def test_catalogue_entries_are_usable(self):
+        names = set()
+        for entry in feeds.CATALOG:
+            self.assertIn(entry["kind"], ("domains", "addresses"))
+            self.assertIn(entry["commercial"], ("yes", "check"))
+            self.assertTrue(entry["title"] and entry["publisher"] and entry["terms"])
+            self.assertNotIn(entry["name"], names)
+            names.add(entry["name"])
+            cfg = self.full()
+            feed = {"name": entry["name"], "url": entry["url"], "enabled": True}
+            section = cfg["dns"]["filter"] if entry["kind"] == "domains" else cfg["blocklist"]
+            section["feeds"] = [feed]
+            self.assertEqual(model.validate(model.normalize(cfg))[0], [], entry["name"])
+
     def test_wanted_feeds(self):
         self.assertEqual(feeds.wanted(self.full()), [
             ("domains", "mal", "https://lists.example/hosts.txt"),
@@ -486,6 +500,12 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(self.call("GET", path)[0], 401)
         self.assertEqual(self.call("POST", "/api/commit", {})[0], 401)
         self.assertEqual(self.call("POST", "/api/login", {"username": "admin", "password": "bad"})[0], 401)
+
+    def test_catalogue_route(self):
+        cookie, _ = self.login()
+        status, data, _ = self.call("GET", "/api/feeds/catalog", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertTrue(any(c["name"] == "feodo-tracker" for c in data["catalog"]))
 
     def test_csrf_required_for_writes(self):
         cookie, csrf = self.login()

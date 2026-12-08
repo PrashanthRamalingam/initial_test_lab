@@ -24,6 +24,28 @@ PROTECTED = model.merge_ranges([model.parse_address(n) for n in (
 )])
 _SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$")
 
+# Free lists offered in the interface.  "commercial" is "yes" only where the
+# publisher's licence clearly allows use in a product that is sold; "check"
+# means the list is free but its terms must be read (or permission obtained)
+# before it is enabled by default in something you sell.
+CATALOG = [
+    {"kind": "addresses", "name": "feodo-tracker", "title": "Botnet control servers",
+     "publisher": "abuse.ch Feodo Tracker", "url": "https://feodotracker.abuse.ch/downloads/ipblocklist.txt",
+     "terms": "CC0: free for commercial and non-commercial use", "commercial": "yes"},
+    {"kind": "addresses", "name": "spamhaus-drop", "title": "Hijacked and criminal networks",
+     "publisher": "Spamhaus DROP", "url": "https://www.spamhaus.org/drop/drop.txt",
+     "terms": "Free under Spamhaus terms; credit required when used in a product", "commercial": "check"},
+    {"kind": "addresses", "name": "et-compromised", "title": "Known compromised hosts",
+     "publisher": "Emerging Threats", "url": "https://rules.emergingthreats.net/blockrules/compromised-ips.txt",
+     "terms": "Free; licence for product use is not clearly stated", "commercial": "check"},
+    {"kind": "domains", "name": "stevenblack", "title": "Advertising and malware sites",
+     "publisher": "StevenBlack unified hosts", "url": "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+     "terms": "MIT licence; combines several third-party lists", "commercial": "yes"},
+    {"kind": "domains", "name": "urlhaus", "title": "Sites that distribute malware",
+     "publisher": "abuse.ch URLhaus", "url": "https://urlhaus.abuse.ch/downloads/hostfile/",
+     "terms": "Free under fair use; commercial use may need a licence from Spamhaus", "commercial": "check"},
+]
+
 
 def parse_domains(text):
     """Accepts hosts files, plain domain lists and ||domain^ filter lines."""

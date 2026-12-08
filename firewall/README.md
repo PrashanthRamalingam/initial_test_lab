@@ -83,11 +83,13 @@ Things to know:
 
 ## Downloaded lists
 
-Block lists are plain text files fetched from addresses you enter: hosts
-files or domain lists for the web filter, address lists for the IP blocklist.
-ZoneGate ships with none. Many public lists are free for personal use but
-restrict commercial redistribution, so **read each list's licence before you
-make it part of a product you sell**. Country blocking downloads one list per
+Block lists are plain text files fetched once a day: hosts files or domain
+lists for the web filter, address lists for the IP blocklist. The **Free
+lists** card on those two pages offers well-known public lists with one
+click, each labelled with its licence. None is switched on by default. Lists
+marked "OK to sell with" have a licence that allows commercial use; for the
+ones marked "Check terms", **read the publisher's terms before you make the
+list part of a product you sell**. You can also enter any other list address. Country blocking downloads one list per
 country from the address in the configuration (`blocklist.country_url`).
 
 ## Tests

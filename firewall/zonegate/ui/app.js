@@ -597,6 +597,20 @@ async function feedCard(kind, title) {
     h('p', {}), h('button', { class: 'btn', onclick: update, disabled: data.updating || !rows.length }, data.updating ? 'Downloading...' : 'Download now'));
 }
 
+/* Free lists that can be added with one click. */
+async function catalogCard(kind, feeds, enable) {
+  let catalog = [];
+  try { catalog = (await api('GET', 'feeds/catalog')).catalog.filter(c => c.kind === kind); } catch (e) {}
+  const add = c => { feeds.push({ name: c.name, url: c.url, enabled: true }); enable(); saveCand(); };
+  return h('div', { class: 'card' }, h('h2', {}, 'Free lists'),
+    h('p', { class: 'muted' }, 'Maintained by security researchers and updated on this firewall every day, at no cost. Adding one also switches this feature on. Commit to start using it.'),
+    table(['Blocks', 'Published by', 'Licence', ''], catalog.map(c => h('tr', {},
+      h('td', {}, h('b', {}, c.title)), h('td', {}, c.publisher),
+      h('td', {}, h('span', { class: 'badge ' + (c.commercial === 'yes' ? 'ok' : 'warn') }, c.commercial === 'yes' ? 'OK to sell with' : 'Check terms'),
+        h('div', { class: 'hint' }, c.terms)),
+      rowActions(feeds.some(f => f.name === c.name || f.url === c.url) ? h('span', { class: 'muted' }, 'Added') : sbtn('Add', () => add(c)))))));
+}
+
 const parseFeeds = lines => lines.map(l => { const [name, url] = l.split(/\s+/); return { name: name || '', url: url || '', enabled: true }; });
 const feedLines = feeds => feeds.map(f => f.name + ' ' + f.url);
 
@@ -670,6 +684,7 @@ pages.dns = async main => {
       h('p', { class: 'muted' }, 'Devices that use this firewall for DNS get no address for a blocked domain, so the site does not load. Devices using another DNS server bypass it; block outbound DNS in the security policy to prevent that.'),
       kv([['Always block', f.block.length + ' domains'], ['Never block', f.allow.length + ' domains'], ['Downloaded lists', f.feeds.length ? chips(f.feeds.map(x => x.name)) : 'none']]),
       h('button', { class: 'btn', onclick: editFilter }, 'Edit')),
+    await catalogCard('domains', f.feeds, () => { f.enabled = true; }),
     await feedCard('domains', 'Downloaded domain lists'));
 };
 
@@ -695,6 +710,7 @@ pages.blocklist = async main => {
           ['Countries', b.countries.length ? chips(b.countries.map(c => c.toUpperCase())) : 'none'],
           ['Threat lists', b.feeds.length ? chips(b.feeds.map(x => x.name)) : 'none'], ['Logging', b.log ? 'on' : 'off']]),
       h('button', { class: 'btn', onclick: edit }, 'Edit')),
+    await catalogCard('addresses', b.feeds, () => { b.enabled = true; }),
     await feedCard('addresses', 'Downloaded address lists'));
 };
 

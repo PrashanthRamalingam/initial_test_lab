@@ -336,6 +336,9 @@ def make_handler(engine, auth, traffic, secure):
                     "feeds": store.info(engine.running) if store else [],
                     "updating": feed_job["running"],
                 }
+            if key == ("GET", "feeds/catalog"):
+                from .feeds import CATALOG
+                return {"catalog": CATALOG}
             if key == ("POST", "feeds/update"):
                 return {"started": update_feeds(force=True)}
             if key == ("POST", "feeds/upload"):
