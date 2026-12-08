@@ -73,6 +73,46 @@ print(json.dumps(out))
 """
 
 
+DNS = r"""
+import socket, struct, sys
+name = sys.argv[2]
+query = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+query += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack("!HH", 1, 1)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1.5)
+try:
+    s.sendto(query, (sys.argv[1], 53)); data = s.recv(512)
+    answers = struct.unpack("!H", data[6:8])[0]
+    print("A " + socket.inet_ntoa(data[-4:]) if answers else "rcode %d" % (data[3] & 15))
+except OSError:
+    print("blocked")
+"""
+
+DHCP = r"""
+import socket, struct, sys
+mac = bytes.fromhex(sys.argv[2].replace(":", ""))
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, sys.argv[1].encode())
+s.bind(("0.0.0.0", 68)); s.settimeout(8)  # the server pings a pool address before offering it
+def packet(kind, extra=b""):
+    head = struct.pack("!BBBBIHH4s4s4s4s", 1, 1, 6, 0, 0x5A474154, 0, 0x8000, *[bytes(4)] * 4)
+    return head + mac + bytes(10) + bytes(192) + bytes([99, 130, 83, 99, 53, 1, kind]) + extra + b"\xff"
+def reply():
+    data = s.recv(1500); opts, i, out = data[240:], 0, {}
+    while i < len(opts) and opts[i] != 255:
+        out[opts[i]] = opts[i + 2:i + 2 + opts[i + 1]]; i += 2 + opts[i + 1]
+    return socket.inet_ntoa(data[16:20]), out
+try:
+    s.sendto(packet(1), ("255.255.255.255", 67)); ip, o = reply()
+    s.sendto(packet(3, bytes([50, 4]) + socket.inet_aton(ip) + bytes([54, 4]) + o[54]), ("255.255.255.255", 67))
+    ip2, o2 = reply()
+    print(ip2, o2[53][0], socket.inet_ntoa(o2[3]), socket.inet_ntoa(o2[6]))
+except OSError as e:
+    print("no-reply", e)
+"""
+
+
 def sh(*cmd, check=True):
     return subprocess.run(cmd, check=check, capture_output=True, text=True)
 
@@ -103,6 +143,14 @@ def config():
             {"name": "pub-web", "type": "destination", "from": ["outside"], "destination": ["203.0.113.1"],
              "service": ["tcp/8080"], "translation": {"address": "10.2.0.10", "port": 80}},
         ],
+        "dhcp": [{"interface": "in0", "start": "10.1.0.100", "end": "10.1.0.110", "lease_hours": 1,
+                  "reservations": [{"name": "printer", "mac": "aa:bb:cc:00:00:01", "ip": "10.1.0.50"}]}],
+        "dns": {"enabled": True, "zones": ["inside"], "upstream": ["203.0.113.50"],
+                "records": [{"name": "nas.lan", "ip": "10.1.0.5"}],
+                "filter": {"enabled": True, "block": ["ads.example"], "allow": ["good.ads.example"],
+                           "feeds": [{"name": "testfeed", "url": "http://203.0.113.50/domains.txt"}]}},
+        "blocklist": {"enabled": True, "block": ["203.0.113.66"], "allow": ["203.0.113.88"],
+                      "feeds": [{"name": "testfeed", "url": "http://203.0.113.50/addresses.txt"}]},
     }
 
 
@@ -129,6 +177,8 @@ class LiveFirewallTest(unittest.TestCase):
             sh("ip", "-n", NS["fw"], "addr", "add", fw_ip, "dev", fw_if)
             sh("ip", "-n", NS["fw"], "link", "set", fw_if, "up")
             sh("ip", "-n", NS[name], "route", "add", "default", "via", fw_ip.split("/")[0])
+        for extra in ("203.0.113.66", "203.0.113.77", "203.0.113.88"):  # more "internet" hosts
+            sh("ip", "-n", NS["out"], "addr", "add", extra + "/24", "dev", "s0")
         with open(os.path.join(cls.dir, "running.json"), "w") as fh:
             json.dump(config(), fh)
         for name, ports in (("out", ["80", "22", "2222"]), ("dmz", ["80", "22"]), ("in", ["80"])):
@@ -226,7 +276,43 @@ class LiveFirewallTest(unittest.TestCase):
         time.sleep(3.5)
         self.assertEqual(self.api("in", "10.1.0.1", [])[0][0], 200, "access returns without any action")
 
-    def test_7_confirmed_commit_survives_restart(self):
+    def test_7_dhcp_and_dns(self):
+        self.assertEqual(ns("in", PY, "-c", DHCP, "c0", "aa:bb:cc:00:00:01").stdout.strip(),
+                         "10.1.0.50 5 10.1.0.1 10.1.0.1", "reserved client gets its fixed address, gateway and DNS")
+        lease = ns("in", PY, "-c", DHCP, "c0", "aa:bb:cc:00:00:02").stdout.split()
+        self.assertEqual(lease[1:], ["5", "10.1.0.1", "10.1.0.1"], lease)
+        self.assertTrue(100 <= int(lease[0].split(".")[3]) <= 110, "other clients get a pool address")
+        leases = self.api("in", "10.1.0.1", [["GET", "/api/dhcp/leases", None]])[0][1]["leases"]
+        self.assertIn(("aa:bb:cc:00:00:01", "10.1.0.50"), {(x["mac"], x["ip"]) for x in leases})
+
+        dns = lambda origin, server, name: ns(origin, PY, "-c", DNS, server, name).stdout.strip()
+        self.assertEqual(dns("in", "10.1.0.1", "nas.lan"), "A 10.1.0.5", "local record resolves")
+        self.assertEqual(dns("in", "10.1.0.1", "ads.example"), "A 0.0.0.0", "blocked domain is sinkholed")
+        self.assertEqual(dns("in", "10.1.0.1", "cdn.ads.example"), "A 0.0.0.0", "and so are its subdomains")
+        self.assertNotEqual(dns("in", "10.1.0.1", "good.ads.example"), "A 0.0.0.0", "allow list carves out an exception")
+        self.assertEqual(dns("out", "203.0.113.1", "nas.lan"), "blocked", "DNS is not offered to the outside")
+        self.assertNotEqual(dns("in", "10.1.0.1", "tracker.example"), "A 0.0.0.0")
+        up = self.api("in", "10.1.0.1", [["POST", "/api/feeds/upload",
+                                          {"kind": "domains", "name": "testfeed", "text": "0.0.0.0 tracker.example\n# c\n"}]])
+        self.assertEqual(up[0], [200, {"entries": 1}])
+        self.assertEqual(dns("in", "10.1.0.1", "tracker.example"), "A 0.0.0.0", "uploaded list takes effect without a commit")
+
+    def test_8_ip_blocklist(self):
+        self.assertEqual(self.connect("in", "203.0.113.66", 80), "blocked", "a listed address is unreachable even on an allowed port")
+        self.assertEqual(self.connect("in", "203.0.113.77", 80), "open out 203.0.113.1")
+        up = self.api("in", "10.1.0.1", [["POST", "/api/feeds/upload", {
+            "kind": "addresses", "name": "testfeed",
+            "text": "203.0.113.76/31 ; bad hosts\n203.0.113.88\n10.0.0.0/8\nnot-an-address\n"}]])
+        self.assertEqual(up[0][0], 200)
+        self.assertEqual(self.connect("in", "203.0.113.77", 80), "blocked", "a feed entry blocks it")
+        self.assertEqual(self.connect("in", "203.0.113.88", 80), "open out 203.0.113.1", "the allow list wins over a feed")
+        self.assertEqual(self.connect("in", "10.2.0.10", 22), "open dmz 10.1.0.10", "a feed can never block private networks")
+        self.assertEqual(self.connect("in", "203.0.113.50", 80), "open out 203.0.113.1")
+        feeds = self.api("in", "10.1.0.1", [["GET", "/api/feeds", None]])[0][1]["feeds"]
+        self.assertEqual({(f["kind"], f["name"], f["entries"]) for f in feeds},
+                         {("domains", "testfeed", 1), ("addresses", "testfeed", 2)})
+
+    def test_9_confirmed_commit_survives_restart(self):
         cfg = config()
         cfg["security_rules"].insert(0, {"name": "ssh-out", "from": ["inside"], "to": ["outside"],
                                          "service": ["tcp/22"], "action": "allow"})

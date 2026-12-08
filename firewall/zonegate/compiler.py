@@ -5,6 +5,7 @@ replaces that table in one transaction, so traffic never sees a half-built
 policy, and nothing outside the table is touched.
 """
 
+from . import feeds as feedlib
 from .model import Resolver, address_elements
 
 TABLE = "zonegate"
@@ -59,17 +60,34 @@ def _log(name, action):
 VERDICTS = {"allow": "accept", "deny": "drop", "reject": "jump zg_reject"}
 
 
-def compile_ruleset(cfg, mgmt_port=8443):
-    """Return (ruleset_text, notes).  cfg must be normalised and valid."""
+def compile_ruleset(cfg, mgmt_port=8443, store=None):
+    """Return (ruleset_text, notes).  cfg must be normalised and valid.
+
+    store is the FeedStore holding downloaded block lists (optional).
+    """
     res = Resolver(cfg)
     notes = []
     system = cfg["system"]
     mgmt = system["mgmt"]
 
+    # ---- IP blocklist: checked before anything else, in both directions --
+    blocked = feedlib.blocked_ranges(cfg, store)
+    block_rules = []
+    if blocked:
+        for direction in ("saddr", "daddr"):
+            if cfg["blocklist"]["log"]:
+                block_rules.append(
+                    "ip %s @zg_block limit rate 10/second %s" % (direction, _log("blocklist", "deny"))
+                )
+            block_rules.append('ip %s @zg_block counter drop comment "sys:blocklist"' % direction)
+    elif cfg["blocklist"]["enabled"]:
+        notes.append("the IP blocklist is enabled but has no entries yet")
+
     # ---- traffic addressed to the firewall itself ------------------------
     inp = [
         "type filter hook input priority filter; policy drop;",
         'iifname "lo" accept',
+    ] + block_rules[: len(block_rules) // 2] + [
         "ct state established,related accept",
         "ct state invalid drop",
         "icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept",
@@ -85,11 +103,24 @@ def compile_ruleset(cfg, mgmt_port=8443):
         inp.append(_join(scope, "tcp dport %s" % _set(ports), 'counter accept comment "sys:management"'))
         if mgmt["ping"]:
             inp.append(_join(scope, 'icmp type echo-request counter accept comment "sys:ping"'))
+    for scope in cfg["dhcp"]:
+        if scope["enabled"]:
+            inp.append('iifname "%s" udp dport 67 counter accept comment "sys:dhcp"' % scope["interface"])
+    if cfg["dns"]["enabled"] and cfg["dns"]["zones"]:
+        dns_ifaces = res.zone_ifaces(cfg["dns"]["zones"])
+        if dns_ifaces:
+            inp.append(
+                'iifname %s meta l4proto { tcp, udp } th dport 53 counter accept comment "sys:dns"'
+                % _ifset(dns_ifaces)
+            )
+    if cfg["vpn"]["enabled"]:
+        inp.append('udp dport %d counter accept comment "sys:vpn"' % cfg["vpn"]["port"])
     inp.append('counter comment "sys:input-default-drop"')
 
     # ---- traffic passing through the firewall ----------------------------
     fwd = [
         "type filter hook forward priority filter; policy drop;",
+    ] + block_rules + [
         "ct state established,related accept",
         "ct state invalid drop",
         'meta nfproto ipv6 counter drop comment "sys:ipv6-blocked"',
@@ -169,8 +200,15 @@ def compile_ruleset(cfg, mgmt_port=8443):
     def chain(name, lines):
         return "    chain %s {\n%s\n    }" % (name, "\n".join("        " + line for line in lines))
 
+    sets = []
+    if blocked:
+        sets.append(
+            "    set zg_block {\n        type ipv4_addr\n        flags interval\n        elements = { %s }\n    }"
+            % ", ".join(address_elements(blocked))
+        )
     body = "\n".join(
-        [
+        sets
+        + [
             chain(
                 "zg_reject",
                 ["meta l4proto tcp reject with tcp reset", "reject with icmpx type admin-prohibited"],

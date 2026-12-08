@@ -12,6 +12,14 @@ import re
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,30}$")
 IFACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,14}$")
 ACTIONS = ("allow", "deny", "reject")
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+)
+MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+WG_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
+COUNTRY_RE = re.compile(r"^[a-z]{2}$")
+URL_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(:\d{1,5})?(/[A-Za-z0-9._~%!$&'()*+,;=:@/?{}-]*)?$")
+DEFAULT_COUNTRY_URL = "https://www.ipdeny.com/ipblocks/data/aggregated/{cc}-aggregated.zone"
 FULL_PORTS = [(0, 65535)]
 
 
@@ -46,7 +54,53 @@ def default_config():
         ],
         "security_rules": [],
         "nat_rules": [],
+        "dhcp": [],
+        "dns": {
+            "enabled": False,
+            "zones": [],
+            "upstream": ["1.1.1.1", "9.9.9.9"],
+            "records": [],
+            "filter": {"enabled": False, "block": [], "allow": [], "feeds": []},
+        },
+        "blocklist": {
+            "enabled": False,
+            "log": True,
+            "block": [],
+            "allow": [],
+            "countries": [],
+            "country_url": DEFAULT_COUNTRY_URL,
+            "feeds": [],
+        },
+        "vpn": {
+            "enabled": False,
+            "interface": "wg0",
+            "port": 51820,
+            "address": "10.99.0.1/24",
+            "endpoint": "",
+            "client_dns": "",
+            "client_routes": ["0.0.0.0/0"],
+            "peers": [],
+        },
     }
+
+
+def _int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _feeds(value):
+    rows = value if isinstance(value, list) else []
+    return [
+        {
+            "name": str(f.get("name", "")).strip(),
+            "url": str(f.get("url", "")).strip(),
+            "enabled": bool(f.get("enabled", True)),
+        }
+        for f in rows if isinstance(f, dict)
+    ]
 
 
 def _as_list(value):
@@ -84,7 +138,7 @@ def normalize(cfg):
     }
 
     def rows(key):
-        value = cfg.get(key, base[key] if key == "services" and key not in cfg else [])
+        value = cfg.get(key, base[key] if key == "services" else [])
         return [r for r in value if isinstance(r, dict)] if isinstance(value, list) else []
 
     out["zones"] = [
@@ -161,6 +215,80 @@ def normalize(cfg):
             }
         )
     out["nat_rules"] = nat
+
+    out["dhcp"] = [
+        {
+            "interface": str(d.get("interface", "")).strip(),
+            "enabled": bool(d.get("enabled", True)),
+            "start": str(d.get("start", "")).strip(),
+            "end": str(d.get("end", "")).strip(),
+            "lease_hours": _int(d.get("lease_hours"), 12),
+            "gateway": str(d.get("gateway", "") or "").strip(),
+            "dns": _as_list(d.get("dns")),
+            "domain": str(d.get("domain", "") or "").strip().lower(),
+            "reservations": [
+                {
+                    "name": str(r.get("name", "")).strip().lower(),
+                    "mac": str(r.get("mac", "")).strip().lower().replace("-", ":"),
+                    "ip": str(r.get("ip", "")).strip(),
+                }
+                for r in (d.get("reservations") if isinstance(d.get("reservations"), list) else [])
+                if isinstance(r, dict)
+            ],
+        }
+        for d in rows("dhcp")
+    ]
+
+    dns = cfg.get("dns") if isinstance(cfg.get("dns"), dict) else {}
+    flt = dns.get("filter") if isinstance(dns.get("filter"), dict) else {}
+    out["dns"] = {
+        "enabled": bool(dns.get("enabled", False)),
+        "zones": _as_list(dns.get("zones")),
+        "upstream": _as_list(dns.get("upstream", base["dns"]["upstream"])),
+        "records": [
+            {"name": str(r.get("name", "")).strip().lower(), "ip": str(r.get("ip", "")).strip()}
+            for r in (dns.get("records") if isinstance(dns.get("records"), list) else [])
+            if isinstance(r, dict)
+        ],
+        "filter": {
+            "enabled": bool(flt.get("enabled", False)),
+            "block": [d.lower() for d in _as_list(flt.get("block"))],
+            "allow": [d.lower() for d in _as_list(flt.get("allow"))],
+            "feeds": _feeds(flt.get("feeds")),
+        },
+    }
+
+    bl = cfg.get("blocklist") if isinstance(cfg.get("blocklist"), dict) else {}
+    out["blocklist"] = {
+        "enabled": bool(bl.get("enabled", False)),
+        "log": bool(bl.get("log", True)),
+        "block": _as_list(bl.get("block")),
+        "allow": _as_list(bl.get("allow")),
+        "countries": sorted({c.lower() for c in _as_list(bl.get("countries"))}),
+        "country_url": str(bl.get("country_url") or DEFAULT_COUNTRY_URL).strip(),
+        "feeds": _feeds(bl.get("feeds")),
+    }
+
+    vpn = cfg.get("vpn") if isinstance(cfg.get("vpn"), dict) else {}
+    out["vpn"] = {
+        "enabled": bool(vpn.get("enabled", False)),
+        "interface": str(vpn.get("interface", "wg0")).strip() or "wg0",
+        "port": _int(vpn.get("port"), 51820),
+        "address": str(vpn.get("address", "10.99.0.1/24")).strip(),
+        "endpoint": str(vpn.get("endpoint", "") or "").strip(),
+        "client_dns": str(vpn.get("client_dns", "") or "").strip(),
+        "client_routes": _as_list(vpn.get("client_routes", ["0.0.0.0/0"])) or ["0.0.0.0/0"],
+        "peers": [
+            {
+                "name": str(p.get("name", "")).strip(),
+                "public_key": str(p.get("public_key", "")).strip(),
+                "address": str(p.get("address", "")).strip(),
+                "enabled": bool(p.get("enabled", True)),
+            }
+            for p in (vpn.get("peers") if isinstance(vpn.get("peers"), list) else [])
+            if isinstance(p, dict)
+        ],
+    }
     return out
 
 
@@ -234,6 +362,35 @@ def ranges_cover(a, b):
 
 def in_ranges(value, ranges):
     return any(lo <= value <= hi for lo, hi in ranges)
+
+
+def subtract_ranges(ranges, holes):
+    """Remove every address in holes from ranges (both merged lists)."""
+    out = []
+    for lo, hi in ranges:
+        pieces = [(lo, hi)]
+        for hlo, hhi in holes:
+            nxt = []
+            for plo, phi in pieces:
+                if hhi < plo or hlo > phi:
+                    nxt.append((plo, phi))
+                    continue
+                if hlo > plo:
+                    nxt.append((plo, hlo - 1))
+                if hhi < phi:
+                    nxt.append((hhi + 1, phi))
+            pieces = nxt
+        out.extend(pieces)
+    return out
+
+
+def single_ip(text):
+    """True when text is exactly one IPv4 address."""
+    try:
+        ipaddress.IPv4Address(str(text).strip())
+        return True
+    except ipaddress.AddressValueError:
+        return False
 
 
 def address_elements(ranges):
@@ -530,7 +687,145 @@ def validate(cfg):
     elif "any" in mgmt["allow_sources"]:
         warn("management access", "the management interface is reachable from every network")
 
+    _validate_services(cfg, res, owner, err, warn)
     return errors, warnings
+
+
+def _check_feeds(where, feeds, err):
+    seen = set()
+    for feed in feeds:
+        if not NAME_RE.match(feed["name"]):
+            err(where, "feed name must be 1-31 letters, digits, '.', '_' or '-'")
+        elif feed["name"] in seen:
+            err(where, "duplicate feed name: %s" % feed["name"])
+        seen.add(feed["name"])
+        if not URL_RE.match(feed["url"]):
+            err(where, "feed '%s' needs an http:// or https:// address" % feed["name"])
+
+
+def _validate_services(cfg, res, owner, err, warn):
+    """DHCP, DNS, IP blocklist and VPN sections."""
+    seen_if = set()
+    for scope in cfg["dhcp"]:
+        where = "DHCP on '%s'" % scope["interface"]
+        if not IFACE_RE.match(scope["interface"]):
+            err(where, "invalid interface name")
+            continue
+        if scope["interface"] in seen_if:
+            err(where, "only one DHCP scope per interface")
+        seen_if.add(scope["interface"])
+        if scope["enabled"] and scope["interface"] not in owner:
+            warn(where, "the interface is in no zone, so its clients cannot reach anything")
+        if not (single_ip(scope["start"]) and single_ip(scope["end"])):
+            err(where, "the address pool needs a first and a last IPv4 address")
+        elif parse_address(scope["start"])[0] > parse_address(scope["end"])[0]:
+            err(where, "the first pool address is after the last")
+        if not (1 <= scope["lease_hours"] <= 8760):
+            err(where, "lease time must be 1-8760 hours")
+        if scope["gateway"] and not single_ip(scope["gateway"]):
+            err(where, "gateway must be an IPv4 address")
+        for server in scope["dns"]:
+            if not single_ip(server):
+                err(where, "DNS server must be an IPv4 address: %s" % server)
+        if scope["domain"] and not DOMAIN_RE.match(scope["domain"]):
+            err(where, "invalid domain name")
+        macs, ips = set(), set()
+        for r in scope["reservations"]:
+            if not MAC_RE.match(r["mac"]):
+                err(where, "reservation needs a MAC address like aa:bb:cc:dd:ee:ff")
+            if not single_ip(r["ip"]):
+                err(where, "reservation needs an IPv4 address")
+            if r["name"] and not DOMAIN_RE.match(r["name"]):
+                err(where, "invalid reservation name: %s" % r["name"])
+            if r["mac"] in macs or r["ip"] in ips:
+                err(where, "duplicate reservation: %s %s" % (r["mac"], r["ip"]))
+            macs.add(r["mac"])
+            ips.add(r["ip"])
+
+    dns = cfg["dns"]
+    for name in dns["zones"]:
+        if name not in res.zones:
+            err("DNS", "unknown zone: %s" % name)
+    for server in dns["upstream"]:
+        if not single_ip(server):
+            err("DNS", "upstream server must be an IPv4 address: %s" % server)
+    if dns["enabled"] and not dns["upstream"]:
+        err("DNS", "at least one upstream DNS server is needed")
+    if dns["enabled"] and not dns["zones"]:
+        warn("DNS", "no zone may use the DNS service yet")
+    for record in dns["records"]:
+        if not DOMAIN_RE.match(record["name"]) or not single_ip(record["ip"]):
+            err("DNS", "local record needs a host name and an IPv4 address: %s" % record["name"])
+    for kind in ("block", "allow"):
+        for domain in dns["filter"][kind]:
+            if not DOMAIN_RE.match(domain):
+                err("DNS filter", "not a domain name: %s" % domain)
+    _check_feeds("DNS filter", dns["filter"]["feeds"], err)
+    if dns["filter"]["enabled"] and not dns["enabled"]:
+        warn("DNS filter", "filtering only works when the DNS service is enabled")
+
+    bl = cfg["blocklist"]
+    for kind in ("block", "allow"):
+        for item in bl[kind]:
+            try:
+                parse_address(item)
+            except ConfigError as exc:
+                err("IP blocklist", str(exc))
+    for cc in bl["countries"]:
+        if not COUNTRY_RE.match(cc):
+            err("IP blocklist", "country must be a two-letter code: %s" % cc)
+    _check_feeds("IP blocklist", bl["feeds"], err)
+    if bl["countries"] and "{cc}" not in bl["country_url"]:
+        err("IP blocklist", "the country list address must contain {cc}")
+    if bl["countries"] and not URL_RE.match(bl["country_url"]):
+        err("IP blocklist", "the country list address must be an http:// or https:// address")
+
+    vpn = cfg["vpn"]
+    if not IFACE_RE.match(vpn["interface"]):
+        err("VPN", "invalid interface name")
+    if not (1 <= vpn["port"] <= 65535):
+        err("VPN", "port must be 1-65535")
+    network = None
+    try:
+        iface = ipaddress.IPv4Interface(vpn["address"])
+        network = iface.network
+        if network.prefixlen > 30:
+            err("VPN", "the VPN network must be /30 or larger")
+    except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError):
+        err("VPN", "address must look like 10.99.0.1/24")
+    if vpn["endpoint"] and not (DOMAIN_RE.match(vpn["endpoint"].lower()) or single_ip(vpn["endpoint"])):
+        err("VPN", "public address must be a host name or an IPv4 address")
+    if vpn["client_dns"] and not single_ip(vpn["client_dns"]):
+        err("VPN", "client DNS must be an IPv4 address")
+    for route in vpn["client_routes"]:
+        try:
+            ipaddress.IPv4Network(route, strict=False)
+        except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError):
+            err("VPN", "client route must be a network like 10.1.0.0/24: %s" % route)
+    names, keys, addrs = set(), set(), set()
+    for peer in vpn["peers"]:
+        where = "VPN user '%s'" % peer["name"]
+        if not NAME_RE.match(peer["name"]):
+            err(where, "name must be 1-31 letters, digits, '.', '_' or '-'")
+        if not WG_KEY_RE.match(peer["public_key"]):
+            err(where, "invalid public key")
+        if not single_ip(peer["address"]):
+            err(where, "address must be an IPv4 address")
+        elif network is not None and (
+            ipaddress.IPv4Address(peer["address"]) not in network
+            or peer["address"] == str(iface.ip)
+        ):
+            err(where, "address must be inside the VPN network and differ from the firewall's")
+        if peer["name"] in names or peer["public_key"] in keys or peer["address"] in addrs:
+            err(where, "duplicate name, key or address")
+        names.add(peer["name"])
+        keys.add(peer["public_key"])
+        addrs.add(peer["address"])
+    if vpn["enabled"]:
+        if vpn["interface"] not in owner:
+            warn("VPN", "interface %s is in no zone, so VPN users cannot reach anything" % vpn["interface"])
+        if not vpn["endpoint"]:
+            warn("VPN", "no public address is set; client profiles will need it filled in by hand")
 
 
 def clone(cfg):

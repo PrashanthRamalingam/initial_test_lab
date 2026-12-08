@@ -216,6 +216,7 @@ function openForm(title, fields, values, onSave) {
     else if (f.type === 'select') {
       ctl = h('select', {}, f.options.map(o => h('option', { value: o.value ?? o, selected: (o.value ?? o) === val }, o.label ?? o)));
     } else if (f.type === 'check') ctl = h('input', { type: 'checkbox', checked: !!val });
+    else if (f.type === 'lines') ctl = h('textarea', { value: (val || []).join('\n'), placeholder: f.placeholder || '', spellcheck: false });
     else ctl = h('input', { type: f.type || 'text', value: val ?? '', placeholder: f.placeholder || '' });
     controls[f.key] = ctl;
     const wrap = f.type === 'check'
@@ -233,7 +234,8 @@ function openForm(title, fields, values, onSave) {
     const out = {};
     for (const f of fields) {
       const c = controls[f.key];
-      out[f.key] = f.type === 'tokens' ? c.getValue() : f.type === 'check' ? c.checked : c.value.trim();
+      out[f.key] = f.type === 'tokens' ? c.getValue() : f.type === 'check' ? c.checked
+        : f.type === 'lines' ? c.value.split('\n').map(l => l.trim()).filter(Boolean) : c.value.trim();
     }
     const problem = onSave(out);
     if (problem) { error.textContent = problem; return; }
@@ -507,6 +509,126 @@ pages.nat = main => {
           sbtn(r.enabled ? 'Disable' : 'Enable', () => { r.enabled = !r.enabled; saveCand(); }),
           sbtn('Edit', () => edit(r)), sbtn('Delete', () => removeItem(list, r.name), 'danger')))),
       'No NAT rules. Add a source NAT rule so internal networks can reach the internet.')));
+};
+
+/* ---------- network services ---------- */
+const noAny = list => list.filter(v => v !== 'any');
+const when = t => (t ? new Date(t * 1000).toLocaleString() : 'never');
+const kv = pairs => h('dl', { class: 'kv' }, pairs.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
+const onOff = v => h('span', { class: 'badge ' + (v ? 'ok' : 'warn') }, v ? 'On' : 'Off');
+
+async function feedCard(kind, title) {
+  let data = { feeds: [], updating: false };
+  try { data = await api('GET', 'feeds'); } catch (e) {}
+  const rows = data.feeds.filter(f => f.kind === kind);
+  const update = async () => { try { await api('POST', 'feeds/update'); toast('Downloading lists in the background...'); } catch (e) { fail(e); } };
+  return h('div', { class: 'card' }, h('h2', {}, title),
+    h('p', { class: 'muted' }, 'Lists in the running configuration. They are downloaded once a day; a committed change to the lists downloads within 15 minutes.'),
+    table(['List', 'Entries', 'Last downloaded', 'Problem'], rows.map(f => h('tr', {},
+      h('td', {}, h('b', {}, f.name), h('div', { class: 'hint' }, f.url)), h('td', { class: 'num' }, fmt(f.entries)),
+      h('td', {}, when(f.updated)), h('td', { class: 'error-text' }, f.error))), 'No lists are active.'),
+    h('p', {}), h('button', { class: 'btn', onclick: update, disabled: data.updating || !rows.length }, data.updating ? 'Downloading...' : 'Download now'));
+}
+
+const parseFeeds = lines => lines.map(l => { const [name, url] = l.split(/\s+/); return { name: name || '', url: url || '', enabled: true }; });
+const feedLines = feeds => feeds.map(f => f.name + ' ' + f.url);
+
+pages.dhcp = async main => {
+  const list = S.cand.dhcp;
+  let leases = [];
+  try { leases = (await api('GET', 'dhcp/leases')).leases; } catch (e) {}
+  const ifaceOptions = [...new Set([...S.cand.zones.flatMap(z => z.interfaces), ...S.ifaces.map(i => i.name)])];
+  const edit = d => openForm(d ? 'Edit DHCP scope' : 'New DHCP scope', [
+    { key: 'interface', label: 'Interface', type: 'select', options: d ? [d.interface] : ifaceOptions.filter(i => !list.some(x => x.interface === i)) },
+    { key: 'lease_hours', label: 'Lease time (hours)', type: 'number' },
+    { key: 'start', label: 'First address', placeholder: '10.1.0.100' },
+    { key: 'end', label: 'Last address', placeholder: '10.1.0.200' },
+    { key: 'gateway', label: 'Gateway (empty = this firewall)' },
+    { key: 'dns', label: 'DNS servers (empty = automatic)', type: 'tokens', options: [] },
+    { key: 'domain', label: 'Domain name (optional)', placeholder: 'office.lan' },
+    { key: 'enabled', label: 'Enabled', type: 'check' },
+    { key: 'reservations', label: 'Fixed addresses, one per line: MAC address, IP address, name', type: 'lines', wide: true,
+      placeholder: 'aa:bb:cc:dd:ee:ff 10.1.0.50 printer' },
+  ], d ? { ...d, reservations: d.reservations.map(r => [r.mac, r.ip, r.name].join(' ').trim()) }
+       : { interface: '', lease_hours: 12, start: '', end: '', gateway: '', dns: [], domain: '', enabled: true, reservations: [] },
+  v => {
+    if (!v.interface) return 'Choose an interface. Add interfaces to a zone first.';
+    const item = { ...v, lease_hours: Number(v.lease_hours) || 12, dns: noAny(v.dns),
+      reservations: v.reservations.map(l => { const [mac, ip, name] = l.split(/[\s,]+/); return { mac: mac || '', ip: ip || '', name: name || '' }; }) };
+    const i = d ? list.indexOf(d) : -1;
+    if (i >= 0) list[i] = item; else list.push(item);
+  });
+  main.append(
+    pageHead('DHCP', 'Hand out addresses to devices on your networks.',
+      h('button', { class: 'btn primary', onclick: () => edit(null) }, 'Add scope')),
+    h('div', { class: 'card' }, table(['Interface', 'Address pool', 'Lease', 'Fixed addresses', 'Status', ''], list.map(d => h('tr', { class: d.enabled ? '' : 'off' },
+      h('td', { class: 'mono' }, d.interface), h('td', { class: 'mono' }, d.start + ' - ' + d.end), h('td', {}, d.lease_hours + ' h'),
+      h('td', { class: 'num' }, d.reservations.length), h('td', {}, onOff(d.enabled)),
+      rowActions(sbtn('Edit', () => edit(d)), sbtn('Delete', () => { if (confirm('Delete this DHCP scope?')) { list.splice(list.indexOf(d), 1); saveCand(); } }, 'danger')))),
+      'No DHCP scopes. Add one for each network whose devices should get addresses automatically.')),
+    h('div', { class: 'card' }, h('h2', {}, 'Current leases'),
+      table(['Address', 'MAC address', 'Name', 'Expires'], leases.map(l => h('tr', {},
+        h('td', { class: 'mono' }, l.ip), h('td', { class: 'mono' }, l.mac), h('td', {}, l.name || '-'), h('td', {}, when(l.expires)))),
+      'No devices have taken an address yet.')));
+};
+
+pages.dns = async main => {
+  const d = S.cand.dns, f = d.filter;
+  const editDns = () => openForm('DNS service', [
+    { key: 'enabled', label: 'Answer DNS queries for my networks', type: 'check', wide: true },
+    { key: 'zones', label: 'Zones that may use it', type: 'tokens', options: zoneNames(), wide: true },
+    { key: 'upstream', label: 'Upstream DNS servers', type: 'tokens', options: ['1.1.1.1', '9.9.9.9', '8.8.8.8'], wide: true,
+      hint: 'Tip: 9.9.9.9 already blocks known malware domains.' },
+    { key: 'records', label: 'Local names, one per line: name, IP address', type: 'lines', wide: true, placeholder: 'nas.office.lan 10.1.0.5' },
+  ], { ...d, records: d.records.map(r => r.name + ' ' + r.ip) }, v => {
+    Object.assign(d, { enabled: v.enabled, zones: noAny(v.zones), upstream: noAny(v.upstream),
+      records: v.records.map(l => { const [name, ip] = l.split(/[\s,]+/); return { name: name || '', ip: ip || '' }; }) });
+  });
+  const editFilter = () => openForm('Web filter', [
+    { key: 'enabled', label: 'Block listed domains', type: 'check', wide: true },
+    { key: 'block', label: 'Always block (one domain per line)', type: 'lines', placeholder: 'badsite.example' },
+    { key: 'allow', label: 'Never block (one domain per line)', type: 'lines', placeholder: 'partner.example' },
+    { key: 'feeds', label: 'Downloaded block lists, one per line: name, address', type: 'lines', wide: true,
+      placeholder: 'malware https://urlhaus.abuse.ch/downloads/hostfile/',
+      hint: 'Hosts files and plain domain lists both work. Check each list’s licence before reselling it as part of a product.' },
+  ], { ...f, feeds: feedLines(f.feeds) }, v => {
+    Object.assign(f, { enabled: v.enabled, block: v.block, allow: v.allow, feeds: parseFeeds(v.feeds) });
+  });
+  main.append(
+    pageHead('DNS & web filter', 'Resolve names for your networks and block unwanted sites by domain.'),
+    h('div', { class: 'card' }, h('h2', {}, 'DNS service ', onOff(d.enabled)),
+      kv([['Zones', d.zones.length ? chips(d.zones) : 'none'], ['Upstream servers', chips(d.upstream)], ['Local names', d.records.length]]),
+      h('button', { class: 'btn', onclick: editDns }, 'Edit')),
+    h('div', { class: 'card' }, h('h2', {}, 'Web filter ', onOff(f.enabled)),
+      h('p', { class: 'muted' }, 'Devices that use this firewall for DNS get no address for a blocked domain, so the site does not load. Devices using another DNS server bypass it; block outbound DNS in the security policy to prevent that.'),
+      kv([['Always block', f.block.length + ' domains'], ['Never block', f.allow.length + ' domains'], ['Downloaded lists', f.feeds.length ? chips(f.feeds.map(x => x.name)) : 'none']]),
+      h('button', { class: 'btn', onclick: editFilter }, 'Edit')),
+    await feedCard('domains', 'Downloaded domain lists'));
+};
+
+pages.blocklist = async main => {
+  const b = S.cand.blocklist;
+  const edit = () => openForm('IP blocklist', [
+    { key: 'enabled', label: 'Drop all traffic to and from listed addresses', type: 'check', wide: true },
+    { key: 'log', label: 'Log blocked traffic', type: 'check', wide: true },
+    { key: 'block', label: 'Always block (address, network or range per line)', type: 'lines', placeholder: '198.51.100.7\n203.0.113.0/24' },
+    { key: 'allow', label: 'Never block', type: 'lines', placeholder: '198.51.100.20' },
+    { key: 'countries', label: 'Blocked countries (two-letter codes)', type: 'tokens', options: [], wide: true, placeholder: 'e.g. kp' },
+    { key: 'feeds', label: 'Downloaded threat lists, one per line: name, address', type: 'lines', wide: true,
+      placeholder: 'spamhaus-drop https://www.spamhaus.org/drop/drop.txt',
+      hint: 'Private address ranges inside a downloaded list are ignored, so a list can never cut off your own network. Check each list’s licence before reselling it.' },
+  ], { ...b, feeds: feedLines(b.feeds) }, v => {
+    Object.assign(b, { enabled: v.enabled, log: v.log, block: v.block, allow: v.allow,
+      countries: noAny(v.countries).map(c => c.toLowerCase()), feeds: parseFeeds(v.feeds) });
+  });
+  main.append(
+    pageHead('IP blocklist', 'Cut off known-bad addresses and whole countries before any other rule is checked.'),
+    h('div', { class: 'card' }, h('h2', {}, 'Blocklist ', onOff(b.enabled)),
+      kv([['Always block', b.block.length + ' entries'], ['Never block', b.allow.length + ' entries'],
+          ['Countries', b.countries.length ? chips(b.countries.map(c => c.toUpperCase())) : 'none'],
+          ['Threat lists', b.feeds.length ? chips(b.feeds.map(x => x.name)) : 'none'], ['Logging', b.log ? 'on' : 'off']]),
+      h('button', { class: 'btn', onclick: edit }, 'Edit')),
+    await feedCard('addresses', 'Downloaded address lists'));
 };
 
 pages.test = main => {

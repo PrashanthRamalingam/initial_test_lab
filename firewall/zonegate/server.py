@@ -58,6 +58,25 @@ def system_interfaces():
 
 
 def make_handler(engine, auth, traffic, secure):
+    import threading
+
+    feed_job = {"running": False}
+
+    def update_feeds(force):
+        if feed_job["running"] or engine.store is None:
+            return False
+        feed_job["running"] = True
+
+        def work():
+            try:
+                if engine.store.update(engine.running, force=force):
+                    engine.refresh()
+            finally:
+                feed_job["running"] = False
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "ZoneGate"
         sys_version = ""
@@ -186,6 +205,7 @@ def make_handler(engine, auth, traffic, secure):
             if key == ("GET", "status"):
                 status = engine.status()
                 status["traffic_log"] = {"active": traffic.active, "error": traffic.error}
+                status["services"] = engine.services.status()
                 status["version"] = __version__
                 return status
             if key == ("GET", "config"):
@@ -231,6 +251,24 @@ def make_handler(engine, auth, traffic, secure):
                 return {"text": "" if errors else engine.compile(engine.running)[0]}
             if key == ("GET", "interfaces"):
                 return {"interfaces": system_interfaces()}
+            if key == ("GET", "dhcp/leases"):
+                return {"leases": engine.services.leases()}
+            if key == ("GET", "feeds"):
+                store = engine.store
+                return {
+                    "feeds": store.info(engine.running) if store else [],
+                    "updating": feed_job["running"],
+                }
+            if key == ("POST", "feeds/update"):
+                return {"started": update_feeds(force=True)}
+            if key == ("POST", "feeds/upload"):
+                data = self._body()
+                if engine.store is None:
+                    raise ApiError(400, "lists are not available in this mode")
+                count = engine.store.save(str(data.get("kind", "")), str(data.get("name", "")), str(data.get("text", "")))
+                engine.refresh()
+                engine.audit(user, "feed-upload", "%s %s (%d entries)" % (data.get("kind"), data.get("name"), count))
+                return {"entries": count}
             if key == ("POST", "password"):
                 data = self._body()
                 new = str(data.get("new", ""))

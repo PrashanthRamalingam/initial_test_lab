@@ -12,8 +12,10 @@ from . import __version__, model
 from .auth import Auth, password_problem
 from .compiler import LOG_GROUP, compile_ruleset
 from .engine import DryRunBackend, Engine, NftBackend
+from .feeds import FeedStore
 from .nflog import TrafficLog
 from .server import build_server, ensure_certificate
+from .services import NoServices, ServiceManager
 
 
 def cmd_run(args):
@@ -30,7 +32,9 @@ def cmd_run(args):
             sys.exit("The 'nft' command was not found. Install nftables (or use --dry-run).")
         backend = NftBackend()
 
-    engine = Engine(args.data, backend, mgmt_port=port)
+    store = FeedStore(args.data)
+    services = NoServices() if args.dry_run else ServiceManager(args.data, store)
+    engine = Engine(args.data, backend, mgmt_port=port, services=services, store=store)
     auth = Auth(args.data)
     first_password = auth.ensure_admin()
 
@@ -42,6 +46,21 @@ def cmd_run(args):
 
     if not engine.boot():
         print("WARNING: %s" % engine.last_error, flush=True)
+
+    if not args.dry_run:
+        def feed_loop():
+            # Refresh downloaded block lists once a day; check every 15 minutes.
+            import time
+            while True:
+                try:
+                    if store.update(engine.running):
+                        engine.refresh()
+                except Exception:
+                    pass
+                time.sleep(900)
+
+        import threading
+        threading.Thread(target=feed_loop, daemon=True).start()
 
     cert = key = None
     if not args.insecure_http:
@@ -70,6 +89,7 @@ def cmd_run(args):
         pass
     finally:
         httpd.server_close()
+        services.stop()
 
 
 def cmd_passwd(args):
@@ -94,7 +114,7 @@ def cmd_compile(args):
         for item in errors:
             print("error: %s: %s" % (item["where"], item["message"]), file=sys.stderr)
         sys.exit(1)
-    text, notes = compile_ruleset(cfg, args.mgmt_port)
+    text, notes = compile_ruleset(cfg, args.mgmt_port, FeedStore(args.data) if os.path.isdir(args.data) else None)
     for note in notes:
         print("note: %s" % note, file=sys.stderr)
     sys.stdout.write(text)

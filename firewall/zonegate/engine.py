@@ -17,6 +17,7 @@ import time
 
 from . import model
 from .compiler import TABLE, compile_ruleset
+from .services import NoServices, ServiceError
 
 
 class NftBackend:
@@ -123,10 +124,12 @@ class CommitError(Exception):
 
 
 class Engine:
-    def __init__(self, data_dir, backend, mgmt_port=8443):
+    def __init__(self, data_dir, backend, mgmt_port=8443, services=None, store=None):
         self.data_dir = data_dir
         self.backend = backend
         self.mgmt_port = mgmt_port
+        self.services = services or NoServices()
+        self.store = store
         self.lock = threading.RLock()
         self.started = time.time()
         os.makedirs(os.path.join(data_dir, "versions"), mode=0o700, exist_ok=True)
@@ -155,7 +158,7 @@ class Engine:
             return self.candidate != self.running
 
     def compile(self, cfg):
-        return compile_ruleset(cfg, self.mgmt_port)
+        return compile_ruleset(cfg, self.mgmt_port, self.store)
 
     # -- candidate ----------------------------------------------------------
     def set_candidate(self, cfg, user="system"):
@@ -184,6 +187,10 @@ class Engine:
                 "zones": "Zone", "addresses": "Address", "address_groups": "Address group",
                 "services": "Service", "security_rules": "Security rule", "nat_rules": "NAT rule",
             }
+            for key, label in (("dhcp", "DHCP settings"), ("dns", "DNS settings"),
+                               ("blocklist", "IP blocklist"), ("vpn", "VPN settings")):
+                if old[key] != new[key]:
+                    changes.append({"kind": "changed", "what": label, "name": ""})
             for key, label in labels.items():
                 a = {r["name"]: r for r in old[key]}
                 b = {r["name"]: r for r in new[key]}
@@ -221,10 +228,28 @@ class Engine:
         ok, msg = self.backend.check(text)
         if not ok:
             raise CommitError("nftables rejected the ruleset: %s" % msg)
+        try:
+            self.services.check(cfg)
+        except ServiceError as exc:
+            raise CommitError(str(exc))
         ok, msg = self.backend.apply(text)
         if not ok:
             raise CommitError("could not load the ruleset: %s" % msg)
+        try:
+            self.services.apply(cfg)
+        except ServiceError as exc:
+            raise CommitError(str(exc))
         return notes
+
+    def refresh(self):
+        """Re-apply the running configuration, e.g. after block lists updated."""
+        with self.lock:
+            try:
+                self._apply(self.running)
+                return True
+            except CommitError as exc:
+                self.last_error = "could not reload after a list update: %s" % exc
+                return False
 
     def boot(self):
         """Load the saved running configuration into the kernel at start-up."""
@@ -249,8 +274,17 @@ class Engine:
             if errors:
                 raise CommitError("the configuration has errors", errors)
             previous = self.running
-            notes = self._apply(new)
+            try:
+                notes = self._apply(new)
+            except CommitError:
+                # A half-applied change (rules in, a service refused): go back.
+                try:
+                    self._apply(previous)
+                except CommitError:
+                    pass
+                raise
             self.running = new
+            self.last_error = ""
             meta = {"time": int(time.time()), "user": user, "comment": str(comment)[:200]}
             confirm_seconds = max(0, min(int(confirm_seconds or 0), 3600))
             if confirm_seconds:

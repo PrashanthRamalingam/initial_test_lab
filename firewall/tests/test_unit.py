@@ -14,7 +14,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from zonegate import model  # noqa: E402
+from zonegate import feeds, model, services  # noqa: E402
 from zonegate.auth import Auth, hash_password, verify_password  # noqa: E402
 from zonegate.compiler import compile_ruleset  # noqa: E402
 from zonegate.engine import CommitError, DryRunBackend, Engine  # noqa: E402
@@ -141,6 +141,89 @@ class CompilerTests(unittest.TestCase):
         text, _ = compile_ruleset(cfg, 8443)
         proc = subprocess.run(["unshare", "-n", "nft", "-c", "-f", "-"], input=text, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class ServicesTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.store = feeds.FeedStore(self.dir)
+
+    def full(self):
+        cfg = sample()
+        cfg["dhcp"] = [{"interface": "in0", "start": "10.1.0.100", "end": "10.1.0.200", "lease_hours": 8,
+                        "domain": "office.lan",
+                        "reservations": [{"name": "printer", "mac": "AA-BB-CC-00-00-01", "ip": "10.1.0.50"}]}]
+        cfg["dns"] = {"enabled": True, "zones": ["inside"], "upstream": ["9.9.9.9"],
+                      "records": [{"name": "nas.lan", "ip": "10.1.0.5"}],
+                      "filter": {"enabled": True, "block": ["Ads.Example"], "allow": ["ok.example"],
+                                 "feeds": [{"name": "mal", "url": "https://lists.example/hosts.txt"}]}}
+        cfg["blocklist"] = {"enabled": True, "block": ["198.51.100.0/24"], "allow": ["198.51.100.7"],
+                            "countries": ["KP"], "feeds": [{"name": "drop", "url": "https://lists.example/drop.txt"}]}
+        return model.normalize(cfg)
+
+    def test_full_config_is_valid(self):
+        self.assertEqual(model.validate(self.full())[0], [])
+
+    def test_parse_domain_lists(self):
+        text = "# comment\n0.0.0.0 Bad.Example\n127.0.0.1 localhost\n||tracker.example^\nplain.example\n" \
+               "not a domain!\n:: ip6.example\n1.2.3.4\nx\"; evil\n"
+        self.assertEqual(feeds.parse_domains(text), ["bad.example", "ip6.example", "plain.example", "tracker.example"])
+
+    def test_parse_address_lists_protect_private_space(self):
+        text = "198.51.100.7 ; note\n203.0.113.0/24 # c\n10.0.0.0/8\n192.168.1.1\n2001:db8::1\njunk\n1.0.0.0 - 1.0.0.255\n"
+        got = model.address_elements(feeds.parse_addresses(text))
+        self.assertEqual(got, ["1.0.0.0/24", "198.51.100.7", "203.0.113.0/24"])
+
+    def test_dnsmasq_config(self):
+        cfg = self.full()
+        self.store.save("domains", "mal", "0.0.0.0 evil.example\n0.0.0.0 ok.example\n")
+        main, block = services.render_dnsmasq(cfg, self.store, "/d", "/d/block.conf")
+        for line in ("interface=in0", "server=9.9.9.9", "host-record=nas.lan,10.1.0.5", "server=/ok.example/#",
+                     "dhcp-range=10.1.0.100,10.1.0.200,8h", "dhcp-host=aa:bb:cc:00:00:01,10.1.0.50,printer",
+                     "dhcp-option=tag:in0,option:domain-name,office.lan", "conf-file=/d/block.conf"):
+            self.assertIn(line + "\n", main)
+        self.assertNotIn("port=0", main)
+        self.assertEqual(block, "address=/ads.example/#\naddress=/evil.example/#\n")
+        cfg["dns"]["enabled"] = False
+        main, block = services.render_dnsmasq(cfg, self.store, "/d", "/d/block.conf")
+        self.assertIn("port=0\n", main)
+        self.assertIn("dhcp-option=tag:in0,option:dns-server,9.9.9.9\n", main)  # hand out a real resolver instead
+        self.assertEqual(block, "")
+
+    def test_blocklist_in_ruleset(self):
+        cfg = self.full()
+        self.store.save("addresses", "drop", "203.0.113.0/24\n10.0.0.0/8\n")
+        self.store.save("addresses", "country-kp", "175.45.176.0/22\n")
+        text, _ = compile_ruleset(cfg, 8443, self.store)
+        self.assertIn("elements = { 175.45.176.0/22, 198.51.100.0-198.51.100.6, 198.51.100.8-198.51.100.255, 203.0.113.0/24 }", text)
+        self.assertLess(text.index("ip saddr @zg_block counter drop"), text.index("ct state established,related accept"))
+        self.assertIn('iifname "in0" udp dport 67', text)
+        self.assertIn('iifname { "in0" } meta l4proto { tcp, udp } th dport 53', text)
+        cfg["blocklist"]["enabled"] = False
+        self.assertNotIn("zg_block", compile_ruleset(cfg, 8443, self.store)[0])
+
+    def test_wanted_feeds(self):
+        self.assertEqual(feeds.wanted(self.full()), [
+            ("domains", "mal", "https://lists.example/hosts.txt"),
+            ("addresses", "drop", "https://lists.example/drop.txt"),
+            ("addresses", "country-kp", "https://www.ipdeny.com/ipblocks/data/aggregated/kp-aggregated.zone"),
+        ])
+        with self.assertRaises(model.ConfigError):
+            self.store.save("domains", "../../etc/x", "a.example")
+
+    def test_rejects_bad_service_settings(self):
+        def errors(mutate):
+            cfg = self.full()
+            mutate(cfg)
+            return " | ".join(e["message"] for e in model.validate(model.normalize(cfg))[0])
+        self.assertIn("MAC address", errors(lambda c: c["dhcp"][0]["reservations"][0].update({"mac": "zz"})))
+        self.assertIn("first pool address is after", errors(lambda c: c["dhcp"][0].update({"start": "10.1.0.250"})))
+        self.assertIn("not a domain name", errors(lambda c: c["dns"]["filter"]["block"].append("bad/#\nserver=6.6.6.6")))
+        self.assertIn("upstream server", errors(lambda c: c["dns"].update({"upstream": ["dns.example"]})))
+        self.assertIn("http:// or https://", errors(lambda c: c["blocklist"]["feeds"][0].update({"url": "file:///etc/shadow"})))
+        self.assertIn("two-letter", errors(lambda c: c["blocklist"].update({"countries": ["korea"]})))
+        self.assertIn("local record", errors(lambda c: c["dns"]["records"].append({"name": "x y", "ip": "1.1.1.1"})))
 
 
 class MatcherTests(unittest.TestCase):
