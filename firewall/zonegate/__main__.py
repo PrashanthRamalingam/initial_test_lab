@@ -17,6 +17,7 @@ from .identity import Identity
 from .nflog import TrafficLog
 from .portal import build_portal
 from .server import build_server, ensure_certificate
+from .ips import RuleStore
 from .services import NoServices, ServiceManager
 from .updater import Updater
 
@@ -36,12 +37,14 @@ def cmd_run(args):
         backend = NftBackend()
 
     store = FeedStore(args.data)
-    services = NoServices(args.data) if args.dry_run else ServiceManager(args.data, store)
+    signatures = RuleStore(args.data)
+    services = (NoServices(args.data, signatures) if args.dry_run
+                else ServiceManager(args.data, store, signatures))
     portal_host, _, portal_port = args.portal_listen.rpartition(":")
     portal_host, portal_port = portal_host or "0.0.0.0", int(portal_port)
     identity = Identity(args.data, backend.add_element, backend.del_element)
     engine = Engine(args.data, backend, mgmt_port=port, services=services, store=store, identity=identity,
-                    portal_port=portal_port)
+                    portal_port=portal_port, inspect_hook=args.inspect_hook != "external")
     auth = Auth(args.data)
     first_password = auth.ensure_admin()
 
@@ -52,11 +55,16 @@ def cmd_run(args):
         if name:
             record["user"] = name
     traffic.enrich = add_user
+    # Threats the inspection engine reports; the same store as the traffic
+    # log, fed from the engine's event file instead of the kernel.
+    threats = TrafficLog(0, os.path.join(args.data, "threats.log"), keep=2000)
+    threats.enrich = add_user
     if args.dry_run:
         traffic.error = "traffic logging is off in dry-run mode"
     else:
         traffic.start()
         services.watch_blocked(traffic.add)
+        services.ips.watch(threats.add)
 
     if not engine.boot():
         print("WARNING: %s" % engine.last_error, flush=True)
@@ -71,6 +79,7 @@ def cmd_run(args):
             while True:
                 try:
                     changed = store.update(engine.running)
+                    changed = signatures.update(engine.running, services.ips.version()) or changed
                     now_offset = time.localtime().tm_gmtoff
                     if changed or now_offset != offset:
                         offset = now_offset
@@ -101,7 +110,7 @@ def cmd_run(args):
 
     app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     updater = Updater(app_dir, args.data, restart=None if args.dry_run else restart)
-    httpd = build_server(engine, auth, traffic, host, port, cert, key, updater)
+    httpd = build_server(engine, auth, traffic, host, port, cert, key, updater, threats)
     updater.started_ok()
     if not args.dry_run:
         import threading
@@ -132,6 +141,7 @@ def cmd_run(args):
     finally:
         httpd.server_close()
         services.stop()
+        services.ips.stop()
 
 
 def cmd_passwd(args):
@@ -166,8 +176,8 @@ def cmd_selftest(args):
     """Prove that this copy of the program is complete and works.  An update
     is only installed after its own self-test has passed."""
     import importlib
-    for name in ("apps", "auth", "compiler", "ed25519", "engine", "feeds", "health", "identity", "matcher", "model",
-                 "nflog", "portal", "server", "services", "updater", "vendor", "vpn"):
+    for name in ("apps", "auth", "compiler", "ed25519", "engine", "feeds", "health", "identity", "ips", "matcher",
+                 "model", "nflog", "portal", "server", "services", "tail", "updater", "vendor", "vpn"):
         importlib.import_module("zonegate." + name)
     here = os.path.dirname(os.path.abspath(__file__))
     for name in ("index.html", "app.js", "style.css", "portal.html", "portal.js"):
@@ -198,6 +208,10 @@ def main(argv=None):
     run = sub.add_parser("run", help="start the firewall manager and web interface")
     run.add_argument("--listen", default="0.0.0.0:8443", help="address:port for the web interface")
     run.add_argument("--portal-listen", default="0.0.0.0:8444", help="address:port for the user sign-in page")
+    run.add_argument("--inspect-hook", choices=("kernel", "external"), default="kernel",
+                     help="how traffic reaches the inspection engine: 'kernel' adds the queue rule to the "
+                          "firewall table (default); 'external' leaves that to a rule you add yourself, for "
+                          "kernels whose nftables cannot queue")
     run.add_argument("--dry-run", action="store_true", help="do not touch the kernel; try the interface safely")
     run.add_argument("--insecure-http", action="store_true", help="serve plain HTTP (testing only)")
     run.add_argument("--cert", help="TLS certificate file (PEM)")

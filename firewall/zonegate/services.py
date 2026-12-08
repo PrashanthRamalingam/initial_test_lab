@@ -15,7 +15,9 @@ import time
 
 from . import feeds as feedlib
 from . import model
+from .ips import IpsError, IpsManager, NoIps, RuleStore
 from .model import Resolver
+from .tail import follow
 from .vpn import WireGuard, WireGuardError
 
 
@@ -120,7 +122,7 @@ def render_dnsmasq(cfg, store, base_dir, block_file):
 
 
 class ServiceManager:
-    def __init__(self, data_dir, store):
+    def __init__(self, data_dir, store, signatures=None):
         self.dir = os.path.join(data_dir, "services")
         os.makedirs(self.dir, mode=0o755, exist_ok=True)
         self.store = store
@@ -131,6 +133,7 @@ class ServiceManager:
         self.wg = WireGuard(data_dir)
         self.dns_log = os.path.join(self.dir, "dns.log")
         self.labels = {}
+        self.ips = IpsManager(data_dir, signatures or RuleStore(data_dir))
         self._kill_stale()
 
     def watch_blocked(self, report, pause=1.0):
@@ -138,44 +141,24 @@ class ServiceManager:
         threading.Thread(target=self._follow_dns_log, args=(report, pause), daemon=True).start()
 
     def _follow_dns_log(self, report, pause):
-        try:
-            offset = os.path.getsize(self.dns_log)  # do not replay what happened before this start
-        except OSError:
-            offset = 0
         recent = {}
-        while True:
-            time.sleep(pause)
-            try:
-                size = os.path.getsize(self.dns_log)
-                if size < offset:
-                    offset = 0
-                if size == offset:
-                    continue
-                with open(self.dns_log, "rb") as fh:
-                    fh.seek(offset)
-                    chunk = fh.read()
-                # Only whole lines; a half-written one is read next time round.
-                chunk = chunk[:chunk.rfind(b"\n") + 1]
-                offset += len(chunk)
-                now = time.time()
-                for line in chunk.decode("utf-8", "replace").splitlines():
-                    hit = parse_blocked_lookup(line)
-                    if not hit:
-                        continue
-                    # A browser asks several times for each name; one entry is enough.
-                    if now - recent.get(hit, 0) < 30:
-                        continue
-                    recent[hit] = now
-                    report({"time": now, "action": "deny", "rule": label_for(self.labels, hit[1]),
-                            "proto": "dns", "src": hit[0], "dst": hit[1], "in": "", "out": ""})
-                if len(recent) > 5000:
-                    recent = {k: t for k, t in recent.items() if now - t < 30}
-                # dnsmasq appends, so emptying the file is safe and keeps it small.
-                if offset >= DNS_LOG_LIMIT and os.path.getsize(self.dns_log) == offset:
-                    os.truncate(self.dns_log, 0)
-                    offset = 0
-            except OSError:
-                continue
+
+        def line(text):
+            hit = parse_blocked_lookup(text)
+            if not hit:
+                return
+            now = time.time()
+            # A browser asks several times for each name; one entry is enough.
+            if now - recent.get(hit, 0) < 30:
+                return
+            if len(recent) > 5000:
+                for key in [k for k, t in recent.items() if now - t >= 30]:
+                    del recent[key]
+            recent[hit] = now
+            report({"time": now, "action": "deny", "rule": label_for(self.labels, hit[1]),
+                    "proto": "dns", "src": hit[0], "dst": hit[1], "in": "", "out": ""})
+
+        follow(self.dns_log, line, DNS_LOG_LIMIT, pause)
 
     def _kill_stale(self):
         """Stop a dnsmasq left behind by a previous manager process."""
@@ -200,6 +183,10 @@ class ServiceManager:
             self.wg.check(cfg)
         except WireGuardError as exc:
             raise ServiceError(str(exc))
+        try:
+            self.ips.check(cfg)
+        except IpsError as exc:
+            raise ServiceError(str(exc))
         if not dnsmasq_needed(cfg):
             return
         if not shutil.which("dnsmasq"):
@@ -220,6 +207,7 @@ class ServiceManager:
         except WireGuardError as exc:
             raise ServiceError(str(exc))
         self.labels = block_labels(cfg)
+        self.ips.apply(cfg)  # starts in the background; traffic is not held up meanwhile
         if not dnsmasq_needed(cfg):
             self.stop()
             return
@@ -276,13 +264,17 @@ class NoServices:
 
     error = ""
 
-    def __init__(self, data_dir=None):
+    def __init__(self, data_dir=None, signatures=None):
         self.wg = WireGuard(data_dir, live=False) if data_dir else None
+        self.ips = NoIps(signatures)
 
     def check(self, cfg):
         pass
 
     def apply(self, cfg):
+        self.ips.apply(cfg)
+
+    def watch_blocked(self, report, pause=1.0):
         pass
 
     def stop(self):

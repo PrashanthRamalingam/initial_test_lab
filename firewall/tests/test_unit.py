@@ -14,7 +14,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from zonegate import feeds, model, services, vpn  # noqa: E402
+from zonegate import feeds, ips, model, services, vpn  # noqa: E402
 from zonegate.auth import Auth, hash_password, totp_code, totp_match, verify_password  # noqa: E402
 from zonegate.compiler import compile_ruleset  # noqa: E402
 from zonegate.engine import CommitError, DryRunBackend, Engine  # noqa: E402
@@ -450,6 +450,230 @@ class ServicesTests(unittest.TestCase):
         self.assertIn("local record", errors(lambda c: c["dns"]["records"].append({"name": "x y", "ip": "1.1.1.1"})))
 
 
+SIG = ('alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:"ET %s"; content:"%s"; %sclasstype:trojan-activity; '
+       'sid:%d; rev:1; metadata:created_at 2024_01_01, signature_severity %s;)\n')
+
+
+def archive(files):
+    import io
+    import tarfile
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+        for name, text in files.items():
+            info = tarfile.TarInfo(name)
+            if text is None:                     # a link instead of a file
+                info.type, info.linkname = tarfile.SYMTYPE, "/etc/shadow"
+                tar.addfile(info)
+                continue
+            info.size = len(text.encode())
+            tar.addfile(info, io.BytesIO(text.encode()))
+    return raw.getvalue()
+
+
+class IpsTests(unittest.TestCase):
+    FILES = {
+        "rules/emerging-malware.rules":
+            SIG % ("MALWARE critical", "aaa", "", 2000001, "Critical")
+            + SIG % ("MALWARE major", "bbb", "", 2000002, "Major")
+            + SIG % ("MALWARE minor", "ccc", "", 2000003, "Minor")
+            + SIG % ("MALWARE helper", "ddd", "flowbits:set,ET.x; flowbits:noalert; ", 2000004, "Critical")
+            + "#" + SIG % ("MALWARE unused", "eee", "", 2000005, "Critical")
+            + "# just a comment\n\n",
+        "rules/emerging-info.rules":
+            SIG % ("INFO plain", "fff", "", 2000006, "Informational")
+            + SIG % ("INFO setter", "ggg", "flowbits:set,ET.y; ", 2000007, "Informational")
+            + SIG % ("INFO but rated major", "hhh", "", 2000008, "Major"),
+        "rules/emerging-hunting.rules": SIG % ("HUNTING lead", "iii", "", 2000009, "Critical"),
+        "rules/classification.config": "config classification: trojan-activity,A Network Trojan was detected,1\n",
+        "rules/LICENSE": "text",
+        "rules/sid-msg.map": "text",
+    }
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.store = ips.RuleStore(self.dir, fetch=lambda url, limit: self.served(url, limit))
+        self.asked = []
+
+    def served(self, url, limit):
+        self.asked.append(url)
+        return archive(self.FILES)
+
+    def cfg(self, **settings):
+        cfg = sample()
+        cfg["ips"] = dict({"enabled": True}, **settings)
+        return model.normalize(cfg)
+
+    def actions(self, cfg):
+        text, counts = ips.build_rules(cfg, self.store)
+        found = {}
+        for line in text.splitlines():
+            if line and not line.startswith("#"):
+                found[int(ips._SID.search(line).group(1))] = line.split()[0]
+        return found, counts
+
+    def test_archive_is_unpacked_safely(self):
+        self.assertEqual(self.store.files(), [])
+        self.assertEqual(self.store.unpack(archive(self.FILES)), 3)
+        self.assertEqual([c for c, _ in self.store.files()], ["hunting", "info", "malware"])
+        self.assertTrue(self.store.classification().endswith("classification.config"))
+        self.assertEqual(sorted(os.listdir(self.store.dir)),
+                         [".updated", "classification.config", "emerging-hunting.rules", "emerging-info.rules",
+                          "emerging-malware.rules"])
+        hostile = dict(self.FILES)
+        hostile.update({"../../outside.rules": SIG % ("X", "x", "", 1, "Major"),
+                        "/abs.rules": SIG % ("X", "x", "", 2, "Major"),
+                        "rules/link.rules": None,
+                        "rules/script.sh": "#!/bin/sh\n"})
+        self.assertEqual(self.store.unpack(archive(hostile)), 3, "odd paths, links and other files are not taken")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "outside.rules")))
+        for bad in (b"not an archive", archive({"rules/empty.rules": "# nothing here\n"}), b""):
+            with self.assertRaises(ips.IpsError):
+                self.store.unpack(bad)
+        self.assertEqual(len(self.store.files()), 3, "a bad download leaves the last good set in place")
+
+    def test_download_and_daily_refresh(self):
+        cfg = self.cfg()
+        self.assertTrue(self.store.update(cfg, "7.0.3"))
+        self.assertEqual(self.asked, ["https://rules.emergingthreats.net/open/suricata-7.0.3/emerging.rules.tar.gz"])
+        self.assertFalse(self.store.update(cfg, "7.0.3"), "fresh enough: not downloaded again")
+        self.assertTrue(self.store.update(cfg, "7.0.3", force=True))
+        old = time.time() - 2 * 24 * 3600
+        os.utime(os.path.join(self.store.dir, ".updated"), (old, old))
+        self.assertTrue(self.store.update(cfg, "7.0.3"))
+        self.assertFalse(self.store.update(self.cfg(enabled=False), "7.0.3", force=True), "off: nothing is fetched")
+
+        def broken(url, limit):
+            raise ips.UpdateError("could not download")
+        self.store.fetch = broken
+        self.assertFalse(self.store.update(cfg, "7.0.3", force=True))
+        self.assertIn("could not download", self.store.error)
+        self.assertEqual(len(self.store.files()), 3)
+
+    def test_levels_decide_what_is_dropped(self):
+        self.store.unpack(archive(self.FILES))
+        found, counts = self.actions(self.cfg(level="monitor"))
+        self.assertEqual(set(found.values()), {"alert"})
+        self.assertEqual(sorted(found), [2000001, 2000002, 2000003, 2000004, 2000007, 2000008, 2000009, 9900001])
+        self.assertEqual((counts["loaded"], counts["blocking"], counts["skipped"]), (7, 0, 1))
+        self.assertNotIn(2000005, found, "signatures the publisher ships switched off stay off")
+        self.assertNotIn(2000006, found, "informational signatures are left out")
+        self.assertIn(2000007, found, "unless another signature depends on what they record")
+
+        found, counts = self.actions(self.cfg(level="critical"))
+        dropped = sorted(sid for sid, action in found.items() if action == "drop")
+        self.assertEqual(dropped, [2000001, 9900001])
+        self.assertEqual(found[2000004], "alert", "a silent helper is never turned into a drop")
+        self.assertEqual(found[2000009], "alert", "analyst leads are never dropped by a level")
+        self.assertEqual(counts["blocking"], 1)
+
+        found, _ = self.actions(self.cfg(level="major"))
+        self.assertEqual(sorted(sid for sid, action in found.items() if action == "drop"),
+                         [2000001, 2000002, 9900001])
+        self.assertEqual(found[2000008], "alert", "the info group is never dropped by a level")
+
+    def test_exceptions_and_own_signatures(self):
+        self.store.unpack(archive(self.FILES))
+        own = ('drop tcp any any -> any any (msg:"mine"; content:"zzz"; sid:9000001; rev:1;)\n'
+               '# a note\n'
+               'alert tcp any any -> any any (msg:"clash"; content:"zzz"; sid:2000002; rev:1;)\n'
+               'alert tcp any any -> any any (msg:"ignored"; content:"zzz"; sid:9000002; rev:1;)')
+        cfg = self.cfg(level="critical", ignore=[{"sid": 2000001, "note": "false alarm"}, {"sid": 9000002}],
+                       block=[{"sid": 2000003}, {"sid": 2000006}, {"sid": 2000004}], informational=True, custom=own)
+        self.assertEqual(model.validate(cfg)[0], [])
+        found, counts = self.actions(cfg)
+        self.assertNotIn(2000001, found)
+        self.assertNotIn(9000002, found)
+        self.assertEqual((found[2000003], found[2000006], found[9000001]), ("drop", "drop", "drop"))
+        self.assertEqual(found[2000004], "alert", "even a forced block leaves a silent helper alone")
+        self.assertEqual(counts["ignored"], 2)
+        text = ips.build_rules(cfg, self.store)[0]
+        self.assertEqual(text.count("sid:2000002;"), 1, "a number is only ever loaded once")
+        self.assertIn('msg:"ET MALWARE major"', text)
+
+    def test_blocked_applications_become_signatures(self):
+        cfg = self.cfg()
+        cfg["applications"] = [{"name": "video", "domains": ["Video.Example", "vid.example"]}]
+        cfg["dns"]["filter"]["block_apps"] = ["video"]
+        rules = ips.app_block_rules(model.normalize(cfg))
+        self.assertEqual(len(rules), 6)
+        self.assertIn('alert tls any any -> any any (msg:"Blocked application: video"; flow:to_server; tls.sni; '
+                      'dotprefix; content:".vid.example"; endswith; nocase; nfq_set_mark:0x40000000/0x40000000;', rules[0])
+        self.assertTrue(rules[1].startswith("alert http ") and "nocase" not in rules[1])
+        self.assertTrue(rules[2].startswith("drop quic ") and "nfq_set_mark" not in rules[2])
+        self.assertEqual(len({ips._SID.search(r).group(1) for r in rules}), 6)
+        self.assertEqual(ips.build_rules(model.normalize(cfg), self.store)[1]["applications"], 6)
+
+    def test_engine_configuration(self):
+        text = ips.render_config(self.cfg(home=["192.168.5.9/24", "10.0.0.0/8"]), "/r", "/l", "/c/classification.config")
+        self.assertIn('HOME_NET: "[192.168.5.0/24,10.0.0.0/8]"', text)
+        self.assertIn("default-rule-path: /r", text)
+        self.assertIn("exception-policy: ignore", text)
+        self.assertIn("fail-open: yes", text)
+        strict = ips.render_config(self.cfg(on_failure="block"), "/r", "/l", "/c")
+        self.assertIn("exception-policy: drop-flow", strict)
+        self.assertIn("fail-open: no", strict)
+
+    def test_events_become_threat_records(self):
+        event = {"event_type": "alert", "src_ip": "10.1.0.5", "src_port": 40000, "dest_ip": "203.0.113.9",
+                 "dest_port": 443, "proto": "TCP", "app_proto": "tls", "tls": {"sni": "bad.example"},
+                 "alert": {"action": "blocked", "signature_id": 2000001, "signature": "ET MALWARE critical",
+                           "category": "A Network Trojan was detected", "severity": 1,
+                           "metadata": {"signature_severity": ["Critical"]}}}
+        got = ips.event_record(event)
+        self.assertEqual((got["action"], got["sid"], got["severity"], got["src"], got["dport"], got["proto"],
+                          got["detail"]), ("blocked", 2000001, "Critical", "10.1.0.5", 443, "tcp", "bad.example"))
+        event["alert"].update(action="allowed", metadata={"signature_severity": ["Informational"]})
+        self.assertIsNone(ips.event_record(event))
+        self.assertEqual(ips.event_record(event, informational=True)["action"], "detected")
+        event["alert"]["action"] = "blocked"
+        self.assertEqual(ips.event_record(event)["action"], "blocked", "whatever was blocked is always shown")
+        event["alert"] = {"action": "allowed", "signature_id": ips.APP_SID_BASE + 1, "signature": "Blocked application: video"}
+        event["http"] = {"hostname": "cdn.video.example", "url": "/watch"}
+        got = ips.event_record(event)
+        self.assertEqual((got["action"], got["detail"], got["severity"]), ("blocked", "cdn.video.example/watch", "Low"))
+        for junk in ({"event_type": "stats"}, {}, [], "text", {"event_type": "alert", "alert": "x"}):
+            ips.event_record(junk)   # never raises
+        self.assertEqual(ips.summarise([])["total"], 0)
+        rows = [dict(got, action="blocked"), dict(got, action="detected", src="10.1.0.6")]
+        self.assertEqual((ips.summarise(rows)["blocked"], ips.summarise(rows)["detected"]), (1, 1))
+
+    def test_settings_are_checked(self):
+        bad = self.cfg(level="everything", on_failure="shrug", zones=["nowhere"], home=["300.1.1.1/8"],
+                       rules_url="ftp://x", ignore=[{"sid": 0}], block=[{"sid": 5}, {"sid": 5}],
+                       custom="alert tcp any any -> any any (msg:\"no number\";)")
+        errors = [e["message"] for e in model.validate(bad)[0]]
+        self.assertEqual(len(errors), 8, errors)
+        warnings = [w["message"] for w in model.validate(self.cfg(on_failure="block"))[1]]
+        self.assertTrue(any("stops whenever the inspection engine is not running" in w for w in warnings))
+        self.assertEqual(model.validate(self.cfg())[0], [])
+        self.assertEqual(model.normalize(sample())["ips"]["enabled"], False)
+
+    def test_traffic_is_handed_to_the_engine(self):
+        text, _ = compile_ruleset(self.cfg(), inspect_queues=[80, 81, 82, 83])
+        self.assertIn("chain inspect {\n        type filter hook forward priority 10; policy accept;\n"
+                      '        counter queue flags bypass,fanout to 80-83 comment "sys:inspect"', text)
+        self.assertIn('meta mark & 0x40000000 == 0x40000000 counter jump zg_reject comment "sys:app-refused"', text)
+        self.assertLess(text.index("chain forward"), text.index("chain inspect"))
+        strict, _ = compile_ruleset(self.cfg(on_failure="block", zones=["outside"]), inspect_queues=[80])
+        self.assertIn('iifname { "out0" } counter queue to 80 comment "sys:inspect"', strict)
+        self.assertIn('oifname { "out0" } counter queue to 80 comment "sys:inspect"', strict)
+        self.assertNotIn("bypass", strict)
+        self.assertNotIn("chain inspect", compile_ruleset(self.cfg(), inspect_queues=None)[0],
+                         "left out when the operator supplies the hand-off rule")
+        self.assertNotIn("queue", compile_ruleset(self.cfg(enabled=False), inspect_queues=[80])[0])
+
+    def test_dry_run_engine_reports_counts(self):
+        self.store.unpack(archive(self.FILES))
+        engine = Engine(self.dir, DryRunBackend(), services=services.NoServices(self.dir, self.store))
+        engine.set_candidate(self.cfg(level="major"))
+        engine.commit()
+        status = engine.services.ips.status()
+        self.assertEqual((status["state"], status["signatures"]["loaded"], status["signatures"]["blocking"]),
+                         ("off", 7, 2))
+        self.assertIn("chain inspect", engine.backend.applied)
+
+
 class VpnTests(unittest.TestCase):
     def test_x25519_rfc7748_vector(self):
         private = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
@@ -731,6 +955,22 @@ class ApiTests(unittest.TestCase):
         cfg = sample()
         cfg["applications"] = self.call("GET", "/api/apps/catalog", cookie=cookie)[1]["catalog"]
         self.assertEqual(model.validate(model.normalize(cfg))[0], [], "every catalogue application is usable")
+
+    def test_intrusion_prevention_routes(self):
+        for path in ("/api/ips", "/api/threats"):
+            self.assertEqual(self.call("GET", path)[0], 401, path)
+        cookie, csrf = self.login()
+        status, data, _ = self.call("GET", "/api/ips", cookie=cookie)
+        self.assertEqual(status, 200)
+        for key in ("installed", "state", "signatures", "updated", "enabled", "self_test_path", "memory_total"):
+            self.assertIn(key, data)
+        self.assertEqual(data["state"], "off")
+        status, data, _ = self.call("GET", "/api/threats?limit=5&q=x", cookie=cookie)
+        self.assertEqual((status, data["records"]), (200, []))
+        self.assertIn("total", data["summary"])
+        self.assertEqual(self.call("POST", "/api/ips/update", {}, cookie=cookie)[0], 403, "needs the CSRF token")
+        status, data, _ = self.call("POST", "/api/ips/update", {}, cookie=cookie, csrf=csrf)
+        self.assertEqual(status, 400, "nothing to download while it is switched off")
 
     def test_csrf_required_for_writes(self):
         cookie, csrf = self.login()

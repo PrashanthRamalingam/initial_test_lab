@@ -6,7 +6,7 @@ policy, and nothing outside the table is touched.
 """
 
 from . import feeds as feedlib
-from .model import DAYS, Resolver, address_elements, principals, rule_apps, rule_principals, set_name
+from .model import DAYS, REFUSE_MARK, Resolver, address_elements, principals, rule_apps, rule_principals, set_name
 
 TABLE = "zonegate"
 LOG_GROUP = 73  # NFLOG group the traffic log reader listens on
@@ -72,7 +72,7 @@ def schedule_match(sched):
     return _join(days, hours)
 
 
-def compile_ruleset(cfg, mgmt_port=8443, store=None, carry=None, portal_port=8444):
+def compile_ruleset(cfg, mgmt_port=8443, store=None, carry=None, portal_port=8444, inspect_queues=None):
     """Return (ruleset_text, notes).  cfg must be normalised and valid.
 
     store is the FeedStore holding downloaded block lists (optional).
@@ -254,6 +254,35 @@ def compile_ruleset(cfg, mgmt_port=8443, store=None, carry=None, portal_port=844
             for match in service_matches(res.services(rule["service"])):
                 post.append(_join("oifname %s" % _ifset(dst_if), common, match, action, comment))
 
+    # ---- intrusion prevention: whatever the access rules allowed is handed
+    #      to the inspection engine, which gives the final verdict.  This is
+    #      a later chain on the same hook, so denied traffic never gets here.
+    inspect = None
+    ips = cfg["ips"]
+    if ips["enabled"] and inspect_queues:
+        flags = ([] if ips["on_failure"] == "block" else ["bypass"]) + (["fanout"] if len(inspect_queues) > 1 else [])
+        target = "queue %sto %s" % (
+            "flags %s " % ",".join(flags) if flags else "",
+            "%d-%d" % (inspect_queues[0], inspect_queues[-1]) if len(inspect_queues) > 1 else "%d" % inspect_queues[0],
+        )
+        tail = 'counter %s comment "sys:inspect"' % target
+        inspect = ["type filter hook forward priority 10; policy accept;"]
+        scope = res.zone_ifaces(ips["zones"]) if ips["zones"] else []
+        if ips["zones"] and not scope:
+            notes.append("intrusion prevention inspects nothing: its zones have no interfaces")
+        elif scope:
+            inspect.append("iifname %s %s" % (_ifset(scope), tail))
+            inspect.append("oifname %s %s" % (_ifset(scope), tail))
+        else:
+            inspect.append(tail)
+
+    # Connections the engine tagged for refusal are answered here, after it.
+    refuse = None
+    if ips["enabled"]:
+        refuse = ["type filter hook forward priority 20; policy accept;",
+                  'meta mark & 0x%08x == 0x%08x counter jump zg_reject comment "sys:app-refused"'
+                  % (REFUSE_MARK, REFUSE_MARK)]
+
     def chain(name, lines):
         return "    chain %s {\n%s\n    }" % (name, "\n".join("        " + line for line in lines))
 
@@ -289,6 +318,10 @@ def compile_ruleset(cfg, mgmt_port=8443, store=None, carry=None, portal_port=844
             chain("guard", guard),
             chain("input", inp),
             chain("forward", fwd),
+        ]
+        + ([chain("inspect", inspect)] if inspect else [])
+        + ([chain("refuse", refuse)] if refuse else [])
+        + [
             chain("prerouting", pre),
             chain("postrouting", post),
         ]

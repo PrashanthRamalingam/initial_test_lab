@@ -50,6 +50,12 @@ class NftBackend:
                 return False, "rules loaded but IP forwarding could not be enabled: %s" % exc
         return ok, msg
 
+    def can_queue(self):
+        """Does this kernel's nftables support handing packets to a program?"""
+        probe = ("table inet zg_probe {\n chain c { type filter hook forward priority 10; policy accept;\n"
+                 "  queue flags bypass to 80\n }\n}\n")
+        return self._run(["-c", "-f", "-"], probe)[0]
+
     def counters(self):
         try:
             proc = subprocess.run(
@@ -109,6 +115,9 @@ class DryRunBackend:
     def check(self, text):
         return True, ""
 
+    def can_queue(self):
+        return True
+
     def apply(self, text):
         self.applied = text
         return True, ""
@@ -156,12 +165,15 @@ class CommitError(Exception):
 
 class Engine:
     def __init__(self, data_dir, backend, mgmt_port=8443, services=None, store=None, identity=None,
-                 portal_port=8444):
+                 portal_port=8444, inspect_hook=True):
         self.data_dir = data_dir
         self.backend = backend
         self.mgmt_port = mgmt_port
         self.identity = identity
         self.portal_port = portal_port
+        # False when the operator hands traffic to the inspection engine with
+        # a rule of their own (for kernels whose nftables cannot queue).
+        self.inspect_hook = inspect_hook
         self.services = services or NoServices()
         self.store = store
         self.lock = threading.RLock()
@@ -201,7 +213,8 @@ class Engine:
                 carry[model.set_name("a", name)] = found
         if self.identity is not None:
             carry.update(self.identity.carry(cfg))
-        return compile_ruleset(cfg, self.mgmt_port, self.store, carry, self.portal_port)
+        return compile_ruleset(cfg, self.mgmt_port, self.store, carry, self.portal_port,
+                               self.services.ips.queues if self.inspect_hook else None)
 
     # -- candidate ----------------------------------------------------------
     def set_candidate(self, cfg, user="system"):
@@ -270,6 +283,9 @@ class Engine:
         text, notes = self.compile(cfg)
         ok, msg = self.backend.check(text)
         if not ok:
+            if "chain inspect" in text and not self.backend.can_queue():
+                raise CommitError("this machine's kernel cannot hand traffic to the inspection engine "
+                                  "(nftables queue support is missing), so intrusion prevention cannot be turned on")
             raise CommitError("nftables rejected the ruleset: %s" % msg)
         try:
             self.services.check(cfg)

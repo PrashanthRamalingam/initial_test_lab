@@ -165,3 +165,5 @@ pre {
 }
 
 .bar { height: 10px; border-radius: 5px; background: var(--accent, #0f766e); opacity: .75; }
+ul.plain { margin: 0; padding-left: 18px; }
+ul.plain li { margin: 6px 0; }

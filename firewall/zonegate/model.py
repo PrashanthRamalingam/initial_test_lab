@@ -22,6 +22,15 @@ COUNTRY_RE = re.compile(r"^[a-z]{2}$")
 URL_RE = re.compile(r"^https?://[A-Za-z0-9.-]+(:\d{1,5})?(/[A-Za-z0-9._~%!$&'()*+,;=:@/?{}-]*)?$")
 DEFAULT_COUNTRY_URL = "https://www.ipdeny.com/ipblocks/data/aggregated/{cc}-aggregated.zone"
 FULL_PORTS = [(0, 65535)]
+DEFAULT_IPS_URL = "https://rules.emergingthreats.net/open/suricata-{version}/emerging.rules.tar.gz"
+DEFAULT_HOME = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+IPS_LEVELS = ("monitor", "critical", "major")
+MAX_SID = 4294967295
+# The inspection engine tags a connection it wants refused with this packet
+# mark; the firewall's own rules then answer it with a reset.  (An engine
+# without administrator rights cannot send one itself.)
+REFUSE_MARK = 0x40000000
+IPS_RULE_RE = re.compile(r"^(alert|drop|reject|pass)\s+\S+\s.+\(.*[;(]\s*sid\s*:\s*\d+\s*;.*\)\s*$")
 
 
 class ConfigError(ValueError):
@@ -80,6 +89,18 @@ def default_config():
             "countries": [],
             "country_url": DEFAULT_COUNTRY_URL,
             "feeds": [],
+        },
+        "ips": {
+            "enabled": False,
+            "level": "monitor",          # monitor | critical | major
+            "zones": [],                 # empty: everything that passes through the firewall
+            "on_failure": "allow",       # what happens to traffic while the engine is not running
+            "informational": False,      # also load and report low-value signatures
+            "home": list(DEFAULT_HOME),  # the networks being protected
+            "rules_url": DEFAULT_IPS_URL,
+            "ignore": [],                # signatures never reported or blocked: [{sid, note}]
+            "block": [],                 # signatures always blocked: [{sid, note}]
+            "custom": "",                # the administrator's own signatures, one per line
         },
         "vpn": {
             "enabled": False,
@@ -335,6 +356,26 @@ def normalize(cfg):
         "countries": sorted({c.lower() for c in _as_list(bl.get("countries"))}),
         "country_url": str(bl.get("country_url") or DEFAULT_COUNTRY_URL).strip(),
         "feeds": _feeds(bl.get("feeds")),
+    }
+
+    ips = cfg.get("ips") if isinstance(cfg.get("ips"), dict) else {}
+
+    def sids(key):
+        rows_ = ips.get(key) if isinstance(ips.get(key), list) else []
+        return [{"sid": _int(r.get("sid"), 0), "note": str(r.get("note", "") or "").strip()[:120]}
+                for r in rows_ if isinstance(r, dict)]
+
+    out["ips"] = {
+        "enabled": bool(ips.get("enabled", False)),
+        "level": str(ips.get("level", "monitor")).strip() or "monitor",
+        "zones": _as_list(ips.get("zones")),
+        "on_failure": str(ips.get("on_failure", "allow")).strip() or "allow",
+        "informational": bool(ips.get("informational", False)),
+        "home": _as_list(ips.get("home", list(DEFAULT_HOME))) or list(DEFAULT_HOME),
+        "rules_url": str(ips.get("rules_url", DEFAULT_IPS_URL) or "").strip(),
+        "ignore": sids("ignore"),
+        "block": sids("block"),
+        "custom": "\n".join(l.rstrip() for l in str(ips.get("custom", "") or "").replace("\r", "").split("\n")).strip(),
     }
 
     vpn = cfg.get("vpn") if isinstance(cfg.get("vpn"), dict) else {}
@@ -854,6 +895,42 @@ def _validate_services(cfg, res, owner, err, warn):
         err("IP blocklist", "the country list address must contain {cc}")
     if bl["countries"] and not URL_RE.match(bl["country_url"]):
         err("IP blocklist", "the country list address must be an http:// or https:// address")
+
+    ips = cfg["ips"]
+    where = "Intrusion prevention"
+    if ips["level"] not in IPS_LEVELS:
+        err(where, "protection level must be one of: %s" % ", ".join(IPS_LEVELS))
+    if ips["on_failure"] not in ("allow", "block"):
+        err(where, "the setting for when inspection is not running must be 'allow' or 'block'")
+    for name in ips["zones"]:
+        if name not in res.zones:
+            err(where, "unknown zone: %s" % name)
+    for net in ips["home"]:
+        try:
+            ipaddress.IPv4Network(net, strict=False)
+        except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError):
+            err(where, "protected network must look like 192.168.0.0/16: %s" % net)
+    if ips["rules_url"] and not URL_RE.match(ips["rules_url"]):
+        err(where, "the signature download address must be an https:// address")
+    listed = set()
+    for kind, label in (("ignore", "ignored"), ("block", "always-blocked")):
+        for entry in ips[kind]:
+            if not (1 <= entry["sid"] <= MAX_SID):
+                err(where, "%s signature needs a signature number" % label)
+            elif entry["sid"] in listed:
+                err(where, "signature %d is listed twice" % entry["sid"])
+            listed.add(entry["sid"])
+    if len(ips["custom"]) > 256 * 1024:
+        err(where, "the administrator's own signatures are limited to 256 KB")
+    for number, line in enumerate(ips["custom"].split("\n"), 1):
+        if line.strip() and not line.lstrip().startswith("#") and not IPS_RULE_RE.match(line.strip()):
+            err(where, "own signature on line %d must start with alert, drop, reject or pass and contain sid:<number>;"
+                % number)
+    if ips["enabled"] and ips["on_failure"] == "block":
+        warn(where, "all traffic through the firewall stops whenever the inspection engine is not running, "
+                    "including the minute it takes to start")
+    if ips["enabled"] and not ips["rules_url"] and not ips["custom"]:
+        warn(where, "no signature download address is set, so only the self-test is detected")
 
     vpn = cfg["vpn"]
     if not IFACE_RE.match(vpn["interface"]):

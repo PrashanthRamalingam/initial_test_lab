@@ -12,7 +12,7 @@ interface.
 
 ![Access rules page](docs/access-rules.png)
 
-## What version 0.3 does
+## What version 0.4 does
 
 | Area | What you get |
 |---|---|
@@ -25,6 +25,7 @@ interface.
 | Attack protection | Packets with a forged source address are dropped (reverse-path check, on by default). New connections per source address can be limited per zone. |
 | DHCP | Address pools per interface, fixed addresses by MAC, lease list. |
 | DNS and web filter | DNS for chosen zones, local names, domain block and allow lists, downloaded block lists. |
+| Intrusion prevention | The traffic your rules allow is handed to an inspection engine (Suricata) with about 40,000 free signatures, refreshed daily. Three levels: report only, block critical, block critical and major. Ignore or always-block single signatures, add your own, and test it with a built-in harmless signature. A threat log shows what was seen and what was stopped. Blocked applications are also stopped by the site name inside the connection. |
 | IP blocklist | Manual entries, downloaded threat lists and whole countries, dropped before any other rule. Downloaded lists can never block private networks. |
 | Free threat lists | A built-in catalogue of public lists, each labelled with its licence, refreshed daily. |
 | Remote-access VPN | WireGuard. Add a user and hand over a QR code or file. Users can be disabled or removed. |
@@ -38,9 +39,9 @@ interface.
 | Checks | Refuses invalid configurations; warns about shadowed rules, expired rules, allow-everything rules, open management access. |
 | Accounts | Administrator and read-only roles, two-factor sign-in (authenticator app), login lockout, audit log. |
 
-Not in this version: intrusion prevention and virus scanning, recognising
-applications by inspecting their traffic, decrypting HTTPS, IPv6 rules (IPv6
-is blocked), high availability, site-to-site VPN, bandwidth control, and
+Not in this version: virus scanning of files, decrypting HTTPS (inspection
+sees the site name and certificate of an encrypted connection, not its
+contents), IPv6 rules (IPv6 is blocked), high availability, site-to-site VPN, bandwidth control, and
 configuring interface addresses and routes (set those with the operating
 system for now). [docs/COMPARISON.md](docs/COMPARISON.md) sets this against
 the big vendors feature by feature.
@@ -139,6 +140,39 @@ The previous version is kept; if the new one fails to start twice, the
 launcher puts the old one back. Never put the signing key in a repository or
 on a firewall: whoever holds it can update every firewall you sold.
 
+## Intrusion prevention
+
+![Threat log page](docs/threat-log.png)
+
+Turn it on under **Protection > Intrusion prevention**, apply, and the
+firewall downloads the signatures and starts the engine (up to a minute).
+Start with *Monitor only* and read the **Threat log** for a week or two
+before choosing a blocking level: a signature that fires on your own
+software can be ignored with one click from the log.
+
+To see it work, open `http://<any web site>/firewall-inspection-test` from a
+computer behind the firewall. The request appears in the threat log, and at
+a blocking level it is stopped.
+
+How it is put together:
+
+- Access rules decide first. Only traffic they allowed is inspected, in a
+  separate step, so a broken engine can never let through what a rule
+  denied.
+- If the engine stops, traffic flows uninspected by default (the firewall
+  restarts the engine). You can choose to block everything instead.
+- The engine runs under its own account with no other rights.
+- Signatures: [Emerging Threats Open](https://rules.emergingthreats.net/),
+  free for commercial use (BSD licence; a few older ones GPLv2). Keep their
+  notices if you ship them with a product.
+
+What it costs, measured on the development machine with the full signature
+set: about half a gigabyte of memory and 30 seconds to start. Inspection is
+far slower than plain forwarding (in one test over virtual links, about
+0.5 Gbit/s inspected against 15 Gbit/s uninspected, on four cores). Expect a
+small office line to be fine and measure on your own hardware before
+promising a figure.
+
 ## Downloaded lists
 
 Block lists are plain text files fetched once a day: hosts files or domain
@@ -182,6 +216,12 @@ one of them and sends real traffic through it. It checks:
 - a user signs in at the sign-in page and gets their group's access at once;
   other devices do not; the log names the user; signing out removes it;
   wrong passwords lock the address out; the page is closed to the internet
+- intrusion prevention with the real engine: a test attack is reported in
+  monitor mode and stopped at the blocking levels, ignored and always-block
+  signatures behave as set, a blocked application is refused by its site
+  name in TLS and HTTP even when the name was resolved elsewhere, a killed
+  engine is restarted, a faulty own signature is refused before it can
+  break anything, and normal traffic keeps flowing throughout
 - that rules stay loaded when the manager stops
 
 The update test runs an installed copy for real and checks that it installs
@@ -190,6 +230,14 @@ packages, and returns to the previous version when an update will not start.
 
 Set `ZONEGATE_ROOT=/opt/zonegate` to run the integration test against an
 installed copy.
+
+Some kernels (including the one these tests were developed on) cannot hand
+packets to a program from nftables. There the test hands them over with an
+iptables rule instead, so the firewall's own hand-off rule is checked for
+syntax only on such machines. Stock Ubuntu and Debian kernels have the
+needed module (`nft_queue`), and the firewall refuses to apply with a clear
+message when it is missing; prove the real hand-off on your own machine
+with the self-test address above.
 
 What the tests do not cover: real network cards and switches, performance
 under load, the systemd service on a booted machine, the operating system's
@@ -202,6 +250,8 @@ list download checked by hand). Test those on your own hardware.
     zonegate/compiler.py   configuration -> one atomic nftables ruleset
     zonegate/engine.py     draft/live, apply, trial apply, history
     zonegate/services.py   DHCP and DNS (dnsmasq) supervision
+    zonegate/ips.py        intrusion prevention: signatures, the engine, threats
+    zonegate/tail.py       following a log file another program writes
     zonegate/feeds.py      downloaded domain and address lists, list catalogue
     zonegate/apps.py       ready-made applications
     zonegate/identity.py   users behind addresses, sign-ins
@@ -220,7 +270,7 @@ list download checked by hand). Test those on your own hardware.
     tools/release.py       vendor tool: signing key and update packages
 
 The program itself uses only the Python standard library. It drives nftables,
-dnsmasq and WireGuard, which the installer adds.
+dnsmasq, WireGuard and Suricata, which the installer adds.
 
 ## Before selling it
 
@@ -236,8 +286,7 @@ dnsmasq and WireGuard, which the installer adds.
 
 ## Roadmap to a complete product
 
-1. Intrusion prevention (Suricata inline) with a threat log, then file and
-   virus checks.
+1. File and virus checks; threat alerts by email.
 2. Interface, VLAN, WAN (DHCP/PPPoE) and routing configuration from the web
    interface, so no Linux knowledge is needed.
 3. Reports and alerts by email; longer log history.

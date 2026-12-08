@@ -891,6 +891,155 @@ pages.logs = main => {
   draw();
 };
 
+/* Intrusion prevention: the inspection engine, its level and its exceptions. */
+const IPS_LEVELS = [
+  { value: 'monitor', label: 'Monitor only: report threats, block nothing' },
+  { value: 'critical', label: 'Block threats rated critical' },
+  { value: 'major', label: 'Block threats rated critical or major' },
+];
+const IPS_STATES = { off: ['Off', 'warn'], starting: ['Starting', 'info'], running: ['Running', 'ok'], failed: ['Stopped', 'bad'] };
+
+pages.ips = async main => {
+  const c = S.cand.ips;
+  const live = S.running.ips;
+  let st = null;
+  let counters = {};
+  try { st = await api('GET', 'ips'); } catch (e) { /* shown below */ }
+  try { counters = (await api('GET', 'counters')).counters; } catch (e) { /* not available */ }
+  const sig = (st && st.signatures) || {};
+  const state = IPS_STATES[st ? st.state : 'off'];
+  const levelName = v => (IPS_LEVELS.find(l => l.value === v) || IPS_LEVELS[0]).label;
+
+  const edit = () => openForm('Intrusion prevention', [
+    { key: 'enabled', label: 'Inspect the traffic that passes through this firewall', type: 'check', wide: true },
+    { key: 'level', label: 'Protection level', type: 'select', options: IPS_LEVELS, wide: true,
+      hint: 'Start with Monitor only for a week or two. Blocking can stop legitimate traffic that happens to look like an attack; the threat log lets you make exceptions first.' },
+    { key: 'zones', label: 'Only inspect traffic entering or leaving these zones', type: 'tokens', options: zoneNames(), placeholder: 'empty = all zones' },
+    { key: 'on_failure', label: 'While the engine is not running', type: 'select', options: [
+      { value: 'allow', label: 'Let traffic through uninspected' }, { value: 'block', label: 'Block all traffic through the firewall' }],
+      hint: 'The engine takes up to a minute to start.' },
+    { key: 'home', label: 'Networks being protected (one per line)', type: 'lines', placeholder: '192.168.0.0/16' },
+    { key: 'informational', label: 'Also load and report low-value informational signatures (noisy)', type: 'check' },
+    { key: 'rules_url', label: 'Signature download address', wide: true, hint: '{version} is replaced by the engine version. Signatures are checked for once a day.' },
+    { key: 'custom', label: 'Your own signatures, one per line (Suricata rule format)', type: 'lines', wide: true,
+      placeholder: 'alert http any any -> any any (msg:"Example"; http.uri; content:"/secret"; sid:9000001; rev:1;)' },
+  ], { ...c, zones: c.zones, custom: c.custom ? c.custom.split('\n') : [] }, v => {
+    Object.assign(c, { enabled: v.enabled, level: v.level, zones: noAny(v.zones), on_failure: v.on_failure, home: v.home,
+      informational: v.informational, rules_url: v.rules_url, custom: v.custom.join('\n') });
+  });
+
+  const addException = kind => openForm(kind === 'ignore' ? 'Ignore a signature' : 'Always block a signature', [
+    { key: 'sid', label: 'Signature number', type: 'number', hint: 'Shown in the threat log.' },
+    { key: 'note', label: 'Why (for your own records)' },
+  ], { sid: '', note: '' }, v => {
+    const sid = Number(v.sid);
+    if (!Number.isInteger(sid) || sid < 1) return 'Enter the signature number from the threat log.';
+    if ([...c.ignore, ...c.block].some(e => e.sid === sid)) return 'That signature is already listed.';
+    c[kind].push({ sid, note: v.note });
+  });
+  const exceptionTable = (kind, empty) => table(['Signature', 'Note', ''], c[kind].map(e => h('tr', {},
+    h('td', { class: 'mono' }, e.sid), h('td', {}, e.note || '-'),
+    rowActions(sbtn('Remove', () => { c[kind] = c[kind].filter(x => x.sid !== e.sid); saveCand(); }, 'danger')))), empty);
+
+  const update = async () => {
+    try { await api('POST', 'ips/update'); toast('Downloading signatures. This page shows the result in a minute.'); setTimeout(route, 4000); }
+    catch (e) { fail(e); }
+  };
+  const inspected = counters['sys:inspect'];
+  const changed = JSON.stringify(c) !== JSON.stringify(live);
+
+  main.append(
+    pageHead('Intrusion prevention', 'Looks inside the traffic your access rules allowed, and reports or blocks what matches a known attack.'),
+    changed ? h('div', { class: 'card' }, h('p', { class: 'muted' }, 'You have changes here that are not applied yet. ',
+      h('a', { href: '#commit' }, 'Apply changes'))) : null,
+    h('div', { class: 'card' }, h('h2', {}, 'Inspection engine ', h('span', { class: 'badge ' + state[1] }, state[0])),
+      S.status.dry_run ? h('p', { class: 'muted' }, 'Dry-run mode: the engine is not started and nothing is inspected.') : null,
+      st && !st.installed && !S.status.dry_run ? h('p', { class: 'error-text' }, 'The suricata package is not installed on this machine. Run the installer again, or install it with: apt install suricata') : null,
+      st && st.state === 'starting' ? h('p', { class: 'muted' }, 'Loading signatures. This takes up to a minute; traffic ' +
+        (live.on_failure === 'block' ? 'is blocked' : 'flows uninspected') + ' until it finishes.') : null,
+      st && st.error ? h('p', { class: 'error-text' }, st.error) : null,
+      st && st.memory_total && st.memory_total < 1.5e9 ? h('p', { class: 'error-text' }, 'This machine has ' + bytes(st.memory_total) +
+        ' of memory. The engine needs about half a gigabyte for the full signature set; give the firewall at least 2 GB.') : null,
+      st && st.download_error ? h('p', { class: 'error-text' }, 'Signature download failed: ' + st.download_error) : null,
+      st ? kv([
+        ['Engine', st.version ? 'Suricata ' + st.version : (st.installed ? 'Suricata' : 'not installed')],
+        ['Protection level', live.enabled ? levelName(live.level) : 'off'],
+        ['Signatures loaded', fmt(sig.loaded) + (sig.loaded ? ' (' + fmt(sig.blocking) + ' set to block, ' + fmt(sig.skipped) + ' informational left out)' : '')],
+        ['Last signature download', when(st.updated)],
+        ['Packets inspected', inspected ? fmt(inspected.packets) : '-'],
+        ['Runs as', st.account === 'root' ? 'administrator (root)' : 'its own restricted account'],
+      ]) : h('p', { class: 'error-text' }, 'The engine status could not be read.'),
+      h('div', { class: 'row' },
+        h('button', { class: 'btn', onclick: update, disabled: !live.enabled || (st && st.updating) }, st && st.updating ? 'Downloading…' : 'Download signatures now'))),
+    h('div', { class: 'card' }, h('h2', {}, 'Settings ', onOff(c.enabled)),
+      kv([['Protection level', levelName(c.level)],
+        ['Inspected zones', c.zones.length ? chips(c.zones) : 'all'],
+        ['While the engine is not running', c.on_failure === 'block' ? 'block all traffic' : 'let traffic through uninspected'],
+        ['Protected networks', chips(c.home)],
+        ['Informational signatures', c.informational ? 'loaded and reported' : 'left out'],
+        ['Your own signatures', c.custom ? c.custom.split('\n').filter(l => l.trim() && !l.trim().startsWith('#')).length : 'none']]),
+      h('button', { class: 'btn', onclick: edit }, 'Edit')),
+    h('div', { class: 'card' }, h('h2', {}, 'Check that it works'),
+      h('p', {}, 'From a device behind the firewall, open any plain ', h('b', {}, 'http://'), ' site with this path added:'),
+      h('p', { class: 'mono' }, 'http://neverssl.com' + ((st && st.self_test_path) || '/firewall-inspection-test')),
+      h('p', { class: 'muted' }, 'It appears in the threat log as “Self-test”. At a blocking level the page does not load; at Monitor only it loads normally.')),
+    h('div', { class: 'card' }, h('h2', {}, 'Ignored signatures'),
+      h('p', { class: 'muted' }, 'False alarms: these are never reported or blocked.'),
+      exceptionTable('ignore', 'None. You can ignore a signature straight from the threat log.'),
+      h('button', { class: 'btn', onclick: () => addException('ignore') }, 'Add')),
+    h('div', { class: 'card' }, h('h2', {}, 'Always-blocked signatures'),
+      h('p', { class: 'muted' }, 'Blocked whatever the protection level.'),
+      exceptionTable('block', 'None.'),
+      h('button', { class: 'btn', onclick: () => addException('block') }, 'Add')),
+    h('div', { class: 'card' }, h('h2', {}, 'What it can and cannot see'),
+      h('ul', { class: 'plain' },
+        h('li', {}, 'It sees everything in unencrypted traffic, and in encrypted traffic the site name, the certificate and the pattern of the connection. It does not decrypt HTTPS.'),
+        h('li', {}, 'Applications you block are also stopped here by the site name inside the connection, so a device that uses another DNS server is still blocked.'),
+        h('li', {}, 'Signatures are the free Emerging Threats Open set (BSD licence, a few under GPLv2). Keep their notices if you redistribute them.'))));
+};
+
+/* Threat log: what the inspection engine reported. */
+pages.threats = main => {
+  const q = h('input', { placeholder: 'Filter: signature, address, action…' });
+  const stats = h('div', { class: 'cards' });
+  const body = h('div', { class: 'nowrap' });
+  let shown = false;
+  const except = (kind, r) => {
+    const c = S.cand.ips;
+    if ([...c.ignore, ...c.block].some(e => e.sid === r.sid)) { toast('Signature ' + r.sid + ' is already listed under Intrusion prevention.', true); return; }
+    if (!confirm((kind === 'ignore' ? 'Stop reporting and blocking' : 'Always block') + ' this signature?\n\n' + r.signature + '\n\nIt takes effect when you apply changes.')) return;
+    c[kind].push({ sid: r.sid, note: r.signature.slice(0, 100) });
+    saveCand();
+  };
+  const draw = async () => {
+    if (document.body.contains(body)) shown = true;
+    else if (shown) return;
+    try {
+      const r = await api('GET', 'threats?limit=300&q=' + encodeURIComponent(q.value));
+      const s = r.summary;
+      fill(stats,
+        h('div', { class: 'stat' }, h('b', {}, fmt(s.total)), h('span', {}, 'Threats reported')),
+        h('div', { class: 'stat' }, h('b', {}, fmt(s.blocked)), h('span', {}, 'Blocked')),
+        h('div', { class: 'stat' }, h('b', {}, fmt(s.detected)), h('span', {}, 'Detected only')));
+      fill(body, table(['Time', 'Action', 'Severity', 'Threat', 'Source', 'User', 'Destination', ''], r.records.map(x => h('tr', {},
+        h('td', { class: 'mono' }, new Date(x.time * 1000).toLocaleString()),
+        h('td', {}, h('span', { class: 'badge ' + (x.action === 'blocked' ? 'deny' : 'warn') }, x.action)),
+        h('td', {}, x.severity),
+        h('td', {}, h('b', {}, x.signature), h('div', { class: 'hint' }, [x.detail, 'signature ' + x.sid].filter(Boolean).join(' · '))),
+        h('td', { class: 'mono' }, x.src + (x.sport != null ? ':' + x.sport : '')), h('td', {}, x.user || '-'),
+        h('td', { class: 'mono' }, x.dst + (x.dport != null ? ':' + x.dport : '')),
+        rowActions(x.sid >= 9900000 ? null : sbtn('Ignore', () => except('ignore', x)),
+          x.sid >= 9900000 || x.action === 'blocked' ? null : sbtn('Always block', () => except('block', x), 'danger')))),
+        S.running.ips.enabled ? 'Nothing reported yet.' : 'Intrusion prevention is off. Turn it on under Protection > Intrusion prevention.'));
+    } catch (e) { /* keep the last view */ }
+    clearTimeout(draw.t); draw.t = setTimeout(draw, 4000);
+  };
+  q.addEventListener('input', () => { clearTimeout(q.t); q.t = setTimeout(draw, 300); });
+  main.append(pageHead('Threat log', 'What the inspection engine reported or blocked. Refreshes automatically.'),
+    stats, h('div', { class: 'card' }, q, h('p', {}), body));
+  draw();
+};
+
 pages.commit = async main => {
   const [diff, versions] = await Promise.all([api('GET', 'diff'), api('GET', 'versions')]);
   const comment = h('input', { placeholder: 'What changed and why (optional)' });
@@ -1280,6 +1429,8 @@ async function route() {
   for (const a of document.querySelectorAll('.nav a')) a.classList.toggle('active', a.getAttribute('href') === '#' + name);
   $('#nav').classList.remove('open');
   const main = h('main', { id: 'main', class: 'main' });
+  // Pages pass null for parts they leave out; the browser would print it as text.
+  main.append = (...kids) => fill.call(null, main, ...main.childNodes, ...kids);
   try { await page(main); } catch (e) { main.append(h('div', { class: 'card' }, h('p', { class: 'error-text' }, e.message))); }
   $('#main').replaceWith(main);
 }

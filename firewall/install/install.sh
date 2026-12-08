@@ -33,6 +33,18 @@ apt-get update -qq
 # otherwise fight ZoneGate for the DHCP and DNS ports.
 apt-get install -y -qq python3 nftables iproute2 openssl dnsmasq-base wireguard-tools qrencode >/dev/null
 
+# Intrusion prevention uses the Suricata inspection engine.  The firewall
+# manager runs and configures it, so the package's own service is switched
+# off, and the engine gets an account of its own with no other rights.
+had_engine=no
+command -v suricata >/dev/null 2>&1 && had_engine=yes
+if apt-get install -y -qq suricata >/dev/null 2>&1; then
+    if [ "$had_engine" = no ] && has_systemd; then systemctl disable --now suricata >/dev/null 2>&1 || true; fi
+    id zgips >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin zgips
+else
+    echo "WARNING: could not install suricata; intrusion prevention will not be available."
+fi
+
 echo "Installing ZoneGate to $APP..."
 rm -rf "$APP.new"
 mkdir -p "$APP.new" "$DATA"

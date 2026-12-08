@@ -21,6 +21,7 @@ any of it to a customer.
 | Top talkers and threat summaries (FortiView, SmartEvent, Cisco dashboards) | Insights page from the traffic log. |
 | "What would happen to this packet?" (Cisco packet tracer, FortiGate policy lookup) | Rule tester, including user and application. |
 | Review-then-activate with rollback (Cisco deploy, Check Point install policy and revisions) | Draft, apply, apply on trial with automatic rollback, saved history. |
+| Intrusion prevention with signature updates and a threat log | Suricata inline with the free Emerging Threats Open signatures, three protection levels, per-signature exceptions, own signatures, threat log. No HTTPS decryption, so encrypted attacks are seen only by site name and certificate. |
 | Health monitoring | System health card on the dashboard. |
 | Signed firmware with rollback | Signed updates, self-test, previous version restored on failure. |
 
@@ -28,9 +29,8 @@ any of it to a customer.
 
 | Capability the big vendors have | Status here |
 |---|---|
-| Intrusion prevention (signatures, protocol analysis) | Not yet. Planned with Suricata; must be built and tested on a real Linux machine. |
 | Virus and malware scanning of files, sandboxing | No. |
-| Recognising applications from the traffic itself | No. Applications are recognised by where they connect, learned through DNS. |
+| Recognising applications from the traffic itself | Partly. Applications are recognised by where they connect (learned through DNS) and by the site name inside TLS, HTTP and QUIC connections. No recognition of an application hiding behind another site's name. |
 | Decrypting and inspecting HTTPS | No. |
 | URL category databases | Domain lists only, no categories. |
 | Directory integration (Active Directory, LDAP, SAML) | No. Local users only. |
@@ -41,13 +41,13 @@ any of it to a customer.
 | Central management of many devices | No. |
 | Hardware acceleration, certified performance figures | No. Speed is whatever Linux does on your hardware, unmeasured. |
 | Security certifications and independent audits | None. |
-| Vendor research team producing protections | None. Protection comes from public lists. |
+| Vendor research team producing protections | None. Protection comes from public lists and the free Emerging Threats Open signatures, which cover less than the paid sets the big vendors maintain. |
 
 ## What this means for selling
 
 A small office that needs a tidy rule set, a web filter, a blocklist, a VPN
 for home workers, per-person rules and a firewall that keeps itself updated
 is covered. A customer whose insurer, auditor or regulator asks for
-intrusion prevention, malware scanning or a certified product is not, until
+malware scanning, HTTPS inspection or a certified product is not, until
 the gaps above are closed. Say so in your sales material; it is cheaper than
 a refund.

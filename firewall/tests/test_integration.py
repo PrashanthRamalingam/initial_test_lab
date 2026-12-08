@@ -158,6 +158,65 @@ except OSError as e:
 """
 
 
+REPLY = r"""
+# A server that answers only after it has been sent something, so a client
+# can tell whether its request arrived.  "PING n" lines get "PONG n" back.
+import socket, sys, threading
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen(32)
+def handle(c):
+    try:
+        c.settimeout(30)
+        while True:
+            data = c.recv(65536)
+            if not data: break
+            if data.startswith(b"PING"): c.sendall(data.replace(b"PING", b"PONG")); continue
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"); break
+    except OSError: pass
+    finally: c.close()
+while True:
+    c, _ = s.accept(); threading.Thread(target=handle, args=(c,), daemon=True).start()
+"""
+
+WEB = r"""
+# Fetch a page: host port path [Host header] [text in the body]
+import socket, sys
+host, port, path = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+name = sys.argv[4] if len(sys.argv) > 4 else host
+body = sys.argv[5] if len(sys.argv) > 5 else ""
+try:
+    s = socket.create_connection((host, port), timeout=2); s.settimeout(3)
+    s.sendall(("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s" % (path, name, len(body), body)).encode())
+    print(s.recv(100).decode().split("\r\n")[0].split(" ")[1])
+except ConnectionResetError: print("reset")
+except OSError: print("blocked")
+"""
+
+TLS = r"""
+# Start a TLS connection naming a site, against a server that does not speak
+# TLS: "reached" means the greeting got through and the server answered.
+import socket, ssl, sys
+try:
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2); s.settimeout(3)
+    ssl.create_default_context().wrap_socket(s, server_hostname=sys.argv[3])
+    print("reached")
+except ssl.SSLError: print("reached")
+except ConnectionResetError: print("reset")
+except OSError: print("blocked")
+"""
+
+LONG = r"""
+# One connection kept open: say something, wait, say something again.
+import socket, sys, time
+try:
+    s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2); s.settimeout(4)
+    s.sendall(b"PING 1\n"); first = s.recv(100)
+    time.sleep(float(sys.argv[3]))
+    s.sendall(b"PING 2\n"); print("survived" if s.recv(100) == b"PONG 2\n" and first == b"PONG 1\n" else "broken")
+except OSError as e: print("broken", type(e).__name__)
+"""
+
+
 def model_days():
     return ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
@@ -233,9 +292,15 @@ class LiveFirewallTest(unittest.TestCase):
         for name, ports in (("out", ["80", "22", "2222"]), ("dmz", ["80", "22"]), ("in", ["80"])):
             cls.procs.append(subprocess.Popen(["ip", "netns", "exec", NS[name], PY, "-c", SERVER, name] + ports))
         cls.log = open(os.path.join(cls.dir, "daemon.log"), "w")
+        # On a kernel whose nftables cannot queue packets, the inspection test
+        # hands traffic to the engine with an iptables rule of its own.
+        probe = "table inet zgt_probe {\n chain c { type filter hook forward priority 10;\n queue to 80\n }\n}\n"
+        cls.kernel_queue = subprocess.run(["nft", "-c", "-f", "-"], input=probe, capture_output=True,
+                                          text=True).returncode == 0
         cls.procs.append(subprocess.Popen(
             ["ip", "netns", "exec", NS["fw"], PY, "-m", "zonegate", "--data", cls.dir, "run",
-             "--listen", "0.0.0.0:%d" % PORT, "--insecure-http"],
+             "--listen", "0.0.0.0:%d" % PORT, "--insecure-http"]
+            + ([] if cls.kernel_queue else ["--inspect-hook", "external"]),
             cwd=ROOT, stdout=cls.log, stderr=subprocess.STDOUT))
         deadline = time.time() + 15
         while time.time() < deadline:
@@ -565,6 +630,161 @@ class LiveFirewallTest(unittest.TestCase):
         self.assertEqual(locked[0], 401, "repeated wrong passwords lock the address out for a while")
         self.apply(config(), "users removed")
         ns("in", "ip", "addr", "del", "10.1.0.20/24", "dev", "c0")
+
+    @unittest.skipUnless(shutil.which("suricata"), "needs the suricata package")
+    def test_895_intrusion_prevention(self):
+        import io
+        import tarfile
+        if not self.kernel_queue:
+            if not shutil.which("iptables"):
+                self.skipTest("this kernel cannot queue from nftables and iptables is not installed")
+            last = 80 + max(1, min(4, os.cpu_count() or 1)) - 1
+            target = ["--queue-balance", "80:%d" % last] if last > 80 else ["--queue-num", "80"]
+            done = ns("fw", "iptables", "-t", "mangle", "-A", "FORWARD", "-j", "NFQUEUE", "--queue-bypass", *target)
+            self.assertEqual(done.returncode, 0, done.stderr)
+
+        # A tiny signature set, published the way the real one is, on this machine.
+        site = os.path.join(self.dir, "signature-site")
+        os.makedirs(site)
+        rule = ('alert tcp any any -> any any (msg:"ET MALWARE Lab marker"; content:"%s"; '
+                'classtype:trojan-activity; sid:%d; rev:1; metadata:signature_severity %s;)\n')
+        files = {
+            "rules/emerging-malware.rules": rule % ("ZGLABMAJOR", 2900001, "Major")
+                                            + rule % ("ZGLABCRIT", 2900002, "Critical")
+                                            + "#" + rule % ("ZGLABUNUSED", 2900003, "Major"),
+            "rules/emerging-info.rules": rule % ("ZGLABINFO", 2900004, "Informational"),
+            "rules/../../escape.rules": rule % ("X", 2900005, "Major"),
+        }
+        with tarfile.open(os.path.join(site, "rules.tar.gz"), "w:gz") as tar:
+            for name, text in files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(text)
+                tar.addfile(info, io.BytesIO(text.encode()))
+        self.procs.insert(0, subprocess.Popen(["ip", "netns", "exec", NS["fw"], PY, "-m", "http.server", "8099",
+                                               "--bind", "127.0.0.1", "--directory", site],
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        self.procs.insert(0, subprocess.Popen(["ip", "netns", "exec", NS["out"], PY, "-c", REPLY, "8088"]))
+        time.sleep(0.5)
+
+        web = lambda path="/", host="news.example", body="": ns(
+            "in", PY, "-c", WEB, "203.0.113.50", "8088", path, host, body).stdout.strip()
+        status = lambda: self.api("in", "10.1.0.1", [["GET", "/api/ips", None]])[0][1]
+        threats = lambda: self.api("in", "10.1.0.1", [["GET", "/api/threats?limit=200", None]])[0][1]
+
+        def wait(what, check, seconds=60):
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                if check():
+                    return
+                time.sleep(1)
+            self.fail("timed out waiting for %s; engine status: %s" % (what, status()))
+
+        def base(**ips):
+            cfg = config()
+            cfg["security_rules"].insert(0, {"name": "lab-out", "from": ["inside"], "to": ["outside"],
+                                             "service": ["tcp/8088"], "action": "allow"})
+            cfg["ips"] = dict({"enabled": True, "rules_url": "http://127.0.0.1:8099/rules.tar.gz"}, **ips)
+            return cfg
+
+        self.apply(base(enabled=False), "lab port opened, inspection still off")
+        self.assertEqual(web(), "200")
+        self.assertEqual(status()["state"], "off")
+        # A connection opened before inspection starts must not be cut when it does.
+        old = subprocess.Popen(["ip", "netns", "exec", NS["in"], PY, "-c", LONG, "203.0.113.50", "8088", "14"],
+                               stdout=subprocess.PIPE, text=True)
+        time.sleep(1)
+
+        # ---- watch only -------------------------------------------------------
+        self.apply(base(level="monitor"), "inspection on, watching only")
+        wait("the engine to start", lambda: status()["state"] == "running")
+        wait("the signatures to be downloaded and loaded", lambda: status()["signatures"].get("loaded") == 2)
+        got = status()
+        self.assertEqual((got["signatures"]["blocking"], got["signatures"]["skipped"], got["download_error"]), (0, 1, ""))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "escape.rules")), "nothing is written outside the store")
+        self.assertEqual(old.communicate(timeout=30)[0].strip(), "survived")
+
+        def seen(sid, action):
+            return any(r["sid"] == sid and r["action"] == action for r in threats()["records"])
+
+        def until_reported(body, sid, action, expect):
+            # The engine loads new signatures in the background; ask until it reports.
+            deadline = time.time() + 40
+            while time.time() < deadline:
+                result = web(body=body)
+                if seen(sid, action):
+                    self.assertEqual(result, expect)
+                    return
+                time.sleep(1)
+            self.fail("signature %d was never reported as %s; threats: %s" % (sid, action, threats()))
+
+        until_reported("x ZGLABMAJOR x", 2900001, "detected", "200")
+        record = [r for r in threats()["records"] if r["sid"] == 2900001][0]
+        self.assertEqual((record["src"], record["dst"], record["dport"], record["severity"], record["signature"]),
+                         ("10.1.0.10", "203.0.113.50", 8088, "Major", "ET MALWARE Lab marker"))
+        self.assertEqual(web(body="x ZGLABINFO x"), "200")
+        self.assertEqual(web(body="x ZGLABUNUSED x"), "200")
+        self.assertEqual(web(path="/firewall-inspection-test"), "200")
+        wait("the self-test to be reported", lambda: seen(9900001, "detected"), 15)
+        self.assertFalse(any(r["sid"] in (2900003, 2900004) for r in threats()["records"]),
+                         "unused and informational signatures are not reported")
+
+        # ---- block what the publisher rates critical ---------------------------
+        self.apply(base(level="critical"), "block critical")
+        wait("the new level to be counted", lambda: status()["signatures"].get("blocking") == 1, 15)
+        until_reported("x ZGLABCRIT x", 2900002, "blocked", "blocked")
+        self.assertEqual(web(body="x ZGLABMAJOR x"), "200", "a major signature is still only reported at this level")
+        self.assertEqual(web(path="/firewall-inspection-test"), "blocked", "the self-test follows the level")
+        self.assertEqual(web(), "200", "ordinary traffic is untouched")
+
+        # ---- block major as well, with one exception and one forced block ------
+        self.apply(base(level="major", ignore=[{"sid": 2900002, "note": "false alarm in the lab"}],
+                        block=[{"sid": 2900004}], informational=True), "block major, with exceptions")
+        wait("the exception to be counted", lambda: status()["signatures"].get("ignored") == 1, 15)
+        until_reported("x ZGLABMAJOR x", 2900001, "blocked", "blocked")
+        until_reported("x ZGLABINFO x", 2900004, "blocked", "blocked")
+        self.assertEqual(web(body="x ZGLABCRIT x"), "200", "an ignored signature no longer blocks")
+        summary = threats()["summary"]
+        self.assertGreaterEqual(summary["blocked"], 3)
+        self.assertEqual(summary["sources"][0]["name"], "10.1.0.10")
+
+        # ---- a blocked application is stopped by the name inside the traffic ----
+        cfg = base(level="monitor")
+        cfg["applications"] = [{"name": "video", "domains": ["video.example"]}]
+        cfg["dns"]["filter"]["block_apps"] = ["video"]
+        self.apply(cfg, "application blocked")
+        tls = lambda name: ns("in", PY, "-c", TLS, "203.0.113.50", "8088", name).stdout.strip()
+        wait("the application signatures to load", lambda: tls("www.video.example") != "reached", 40)
+        self.assertEqual(tls("www.video.example"), "reset", "a device that skipped our DNS is still stopped")
+        self.assertEqual(tls("video.example"), "reset")
+        self.assertEqual(tls("news.example"), "reached")
+        self.assertEqual(tls("notvideo.example"), "reached", "only the name and names under it match")
+        self.assertEqual(web(host="cdn.video.example"), "reset")
+        self.assertEqual(web(host="news.example"), "200")
+        wait("the application block to be reported", lambda: any(
+            r["signature"] == "Blocked application: video" and r["detail"] == "www.video.example"
+            and r["action"] == "blocked" for r in threats()["records"]), 15)
+
+        # ---- the engine stops: traffic keeps flowing, and it is started again ---
+        os.kill(status()["pid"], 9)
+        self.assertEqual(web(), "200", "traffic is not held up while inspection is down")
+        wait("the stopped engine to be noticed", lambda: status()["state"] != "running", 15)
+        wait("the engine to be restarted", lambda: status()["state"] == "running", 60)
+        self.assertIn("stopped", status()["error"])
+
+        # ---- own signatures are checked before they are accepted ----------------
+        bad = base(custom='alert tcp any any -> any any (msg:"broken"; content:"x; sid:9000009;)')
+        put, commit = self.api("in", "10.1.0.1", [["PUT", "/api/config/candidate", bad],
+                                                   ["POST", "/api/commit", {"comment": "bad signature"}]])
+        self.assertEqual(commit[0], 400, commit)
+        self.assertIn("rejected", commit[1]["error"])
+        self.apply(base(level="monitor", custom='drop tcp any any -> any any (msg:"Own rule"; content:"ZGLABOWN"; '
+                                                'sid:9000010; rev:1;)'), "own signature")
+        until_reported("x ZGLABOWN x", 9000010, "blocked", "blocked")
+
+        # ---- off again -----------------------------------------------------------
+        self.apply(config(), "inspection off")
+        wait("the engine to stop", lambda: status()["state"] == "off", 20)
+        self.assertEqual(self.connect("in", "203.0.113.50", 80), "open out 203.0.113.1")
 
     def test_9_confirmed_commit_survives_restart(self):
         cfg = config()

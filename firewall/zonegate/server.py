@@ -12,6 +12,7 @@ from . import __version__, model, vendor
 from .auth import password_problem, totp_uri
 from .engine import CommitError
 from .matcher import trace
+from . import ips as ipslib
 from . import vpn as vpnlib
 
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
@@ -58,10 +59,28 @@ def system_interfaces():
             return []
 
 
-def make_handler(engine, auth, traffic, secure, updater=None):
+def make_handler(engine, auth, traffic, secure, updater=None, threats=None):
     import threading
 
     feed_job = {"running": False}
+    signature_job = {"running": False}
+
+    def update_signatures(force):
+        """Download the intrusion signatures in the background, then load them."""
+        ips = engine.services.ips
+        if signature_job["running"] or not ips.live:
+            return False
+        signature_job["running"] = True
+
+        def work():
+            try:
+                if ips.store.update(engine.running, ips.version(), force=force):
+                    engine.refresh()
+            finally:
+                signature_job["running"] = False
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
 
     def update_feeds(force):
         if feed_job["running"] or engine.store is None:
@@ -293,7 +312,10 @@ def make_handler(engine, auth, traffic, secure, updater=None):
                 return engine.diff()
             if key == ("POST", "commit"):
                 data = self._body()
-                return engine.commit(user, data.get("comment", ""), data.get("confirm_seconds", 0))
+                result = engine.commit(user, data.get("comment", ""), data.get("confirm_seconds", 0))
+                if engine.running["ips"]["enabled"] and engine.services.ips.store.updated() is None:
+                    update_signatures(force=False)  # first use: fetch the signatures straight away
+                return result
             if key == ("POST", "commit/confirm"):
                 engine.confirm(user)
                 return {"ok": True}
@@ -311,6 +333,22 @@ def make_handler(engine, auth, traffic, secure, updater=None):
                     "active": traffic.active,
                     "error": traffic.error,
                 }
+            if key == ("GET", "ips"):
+                status = engine.services.ips.status()
+                from .health import system_health
+                status.update(updating=signature_job["running"], enabled=engine.running["ips"]["enabled"],
+                              self_test_path=ipslib.SELF_TEST_PATH,
+                              memory_total=system_health(engine.running, engine.data_dir)["memory_total"])
+                return status
+            if key == ("POST", "ips/update"):
+                if not engine.running["ips"]["enabled"]:
+                    raise ApiError(400, "turn intrusion prevention on and apply the change first")
+                engine.audit(user, "signatures-update")
+                return {"started": update_signatures(force=True)}
+            if key == ("GET", "threats"):
+                limit = (query.get("limit") or ["200"])[0]
+                rows = threats.query(int(limit) if limit.isdigit() else 200, (query.get("q") or [""])[0]) if threats else []
+                return {"records": rows, "summary": ipslib.summarise(threats.query(2000) if threats else [])}
             if key == ("POST", "test"):
                 data = self._body()
                 which = engine.running if data.get("which") == "running" else engine.candidate
@@ -441,8 +479,8 @@ def ensure_certificate(data_dir):
     return cert, key
 
 
-def build_server(engine, auth, traffic, host, port, cert=None, key=None, updater=None):
-    handler = make_handler(engine, auth, traffic, secure=bool(cert), updater=updater)
+def build_server(engine, auth, traffic, host, port, cert=None, key=None, updater=None, threats=None):
+    handler = make_handler(engine, auth, traffic, secure=bool(cert), updater=updater, threats=threats)
     httpd = ThreadingHTTPServer((host, port), handler)
     httpd.daemon_threads = True
     if cert:
