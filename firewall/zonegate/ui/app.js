@@ -141,7 +141,7 @@ async function confirmCommit() {
 }
 
 async function saveCand() {
-  try {
+  try {  // callers may await this to act after the save
     const r = await api('PUT', 'config/candidate', S.cand);
     S.cand = r.config;
     await refreshStatus();
@@ -316,6 +316,9 @@ pages.dashboard = async main => {
     .sort((a, b) => b[1].packets - a[1].packets).slice(0, 8);
   main.append(
     pageHead('Dashboard', 'What this firewall is enforcing right now.'),
+    c.zones.length ? null : h('div', { class: 'card' }, h('h2', {}, 'This firewall is not set up yet'),
+      h('p', { class: 'muted' }, 'Right now it blocks everything passing through it. Quick setup builds a standard office policy in one step.'),
+      h('a', { class: 'btn primary', href: '#setup' }, 'Start quick setup')),
     h('div', { class: 'cards' },
       h('div', { class: 'stat' }, h('b', {}, S.status.dry_run ? 'Dry run' : 'Enforcing'), h('span', {}, 'Mode')),
       h('div', { class: 'stat' }, h('b', {}, c.zones.length), h('span', {}, 'Zones')),
@@ -334,6 +337,59 @@ pages.dashboard = async main => {
         h('td', {}, k.replace(/^rule:/, '').replace(/^sys:/, 'built-in: ')),
         h('td', { class: 'num' }, fmt(v.packets)), h('td', { class: 'num' }, fmt(v.bytes)))),
       S.status.dry_run ? 'Counters are not available in dry-run mode.' : 'No traffic counted yet.')));
+};
+
+/* Quick setup: one form that builds a complete, sensible office policy. */
+pages.setup = main => {
+  const ifs = S.ifaces;
+  if (ifs.length < 2) {
+    main.append(pageHead('Quick setup', 'Build a working office firewall in one step.'),
+      h('div', { class: 'card empty' }, 'Quick setup needs two network interfaces: one to the internet and one to the office. This machine has ' + ifs.length + '.'));
+    return;
+  }
+  const label = i => i.name + (i.addresses.length ? ' (' + i.addresses.join(', ') + ')' : ' (no address)');
+  const wan = h('select', {}, ifs.map(i => h('option', { value: i.name }, label(i))));
+  const lan = h('select', {}, ifs.map((i, n) => h('option', { value: i.name, selected: n === 1 }, label(i))));
+  const dhcp = h('input', { type: 'checkbox', checked: true });
+  const dns = h('input', { type: 'checkbox', checked: true });
+  const lock = h('input', { type: 'checkbox', checked: true });
+  const note = h('p', { class: 'error-text' });
+  const build = () => {
+    note.textContent = '';
+    if (wan.value === lan.value) { note.textContent = 'Choose two different interfaces.'; return; }
+    const lanIf = ifs.find(i => i.name === lan.value);
+    const m = lanIf.addresses.length && lanIf.addresses[0].match(/^(\d+\.\d+\.\d+)\.(\d+)\/(\d+)$/);
+    if (dhcp.checked && !(m && Number(m[3]) <= 24)) {
+      note.textContent = 'To hand out addresses, the office interface first needs an address with a /24 or larger network, for example 192.168.10.1/24.';
+      return;
+    }
+    if (S.cand.zones.length && !confirm('This replaces the zones, rules and services in your uncommitted configuration. Continue?')) return;
+    const c = S.cand;
+    c.zones = [{ name: 'outside', interfaces: [wan.value], description: 'Internet' },
+               { name: 'inside', interfaces: [lan.value], description: 'Office network' }];
+    c.security_rules = [{ name: 'office-to-internet', from: ['inside'], to: ['outside'], source: ['any'], destination: ['any'],
+      service: ['any'], action: 'allow', log: true, enabled: true, description: 'Office devices may reach the internet' }];
+    c.nat_rules = [{ name: 'internet', type: 'source', from: ['inside'], to: ['outside'], source: ['any'], destination: ['any'],
+      service: ['any'], translation: { mode: 'interface', address: '', port: null }, enabled: true, description: 'Hide office addresses behind the firewall' }];
+    c.dhcp = dhcp.checked ? [{ interface: lan.value, enabled: true, start: m[1] + '.100', end: m[1] + '.199', lease_hours: 12,
+      gateway: '', dns: [], domain: '', reservations: [] }] : [];
+    c.dns.enabled = dns.checked;
+    c.dns.zones = dns.checked ? ['inside'] : [];
+    if (lock.checked) c.system.mgmt.allow_zones = ['inside'];
+    saveCand().then(() => { toast('Configuration built. Review it, then commit.'); location.hash = '#commit'; });
+  };
+  const check = (el, text) => h('label', { class: 'check wide' }, el, text);
+  main.append(
+    pageHead('Quick setup', 'Build a working office firewall in one step. You can change everything afterwards.'),
+    h('div', { class: 'card' },
+      h('div', { class: 'form-grid' },
+        h('label', {}, 'Interface connected to the internet', wan), h('label', {}, 'Interface connected to the office network', lan),
+        check(dhcp, 'Hand out addresses to office devices (DHCP)'),
+        check(dns, 'Resolve names for office devices (DNS), ready for the web filter'),
+        check(lock, 'Only allow this management page from the office network')),
+      note,
+      h('p', { class: 'muted' }, 'This creates two zones (inside and outside), lets the office reach the internet, hides office addresses behind the firewall, and blocks everything coming in from the internet. Nothing changes until you commit.'),
+      h('button', { class: 'btn primary', onclick: build }, 'Build configuration')));
 };
 
 pages.zones = main => {

@@ -23,7 +23,8 @@ import tempfile
 import time
 import unittest
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Set ZONEGATE_ROOT to test an installed copy (e.g. /opt/zonegate) instead of this checkout.
+ROOT = os.environ.get("ZONEGATE_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NS = {"in": "zgt-in", "dmz": "zgt-dmz", "out": "zgt-out", "fw": "zgt-fw"}
 PORT = 8443
 PY = sys.executable

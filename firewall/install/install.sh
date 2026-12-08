@@ -1,0 +1,63 @@
+#!/bin/sh
+# ZoneGate installer for Debian and Ubuntu.
+#   sudo sh install/install.sh            install or upgrade
+#   sudo sh install/install.sh --remove   stop and remove (keeps /var/lib/zonegate)
+set -eu
+
+APP=/opt/zonegate
+DATA=/var/lib/zonegate
+UNIT=/etc/systemd/system/zonegate.service
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+
+[ "$(id -u)" = 0 ] || { echo "Run this as root (sudo)." >&2; exit 1; }
+has_systemd() { command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; }
+
+if [ "${1:-}" = "--remove" ]; then
+    if has_systemd; then systemctl disable --now zonegate 2>/dev/null || true; fi
+    rm -f "$UNIT"
+    [ -d "$APP" ] && (cd "$APP" && python3 -m zonegate flush) 2>/dev/null || true
+    rm -rf "$APP"
+    echo "ZoneGate removed. Your configuration is still in $DATA; delete it by hand if you no longer need it."
+    exit 0
+fi
+
+command -v apt-get >/dev/null 2>&1 || { echo "This installer supports Debian and Ubuntu (apt)." >&2; exit 1; }
+
+echo "Installing required packages..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+# dnsmasq-base ships the program without its own system service, which would
+# otherwise fight ZoneGate for the DHCP and DNS ports.
+apt-get install -y -qq python3 nftables iproute2 openssl dnsmasq-base wireguard-tools qrencode >/dev/null
+
+echo "Installing ZoneGate to $APP..."
+rm -rf "$APP.new"
+mkdir -p "$APP.new" "$DATA"
+cp -r "$SRC/zonegate" "$SRC/install" "$SRC/README.md" "$APP.new/"
+find "$APP.new" -name __pycache__ -type d -prune -exec rm -rf {} +
+rm -rf "$APP"
+mv "$APP.new" "$APP"
+chmod 700 "$DATA"
+
+for other in ufw firewalld; do
+    if has_systemd && systemctl is-active --quiet "$other" 2>/dev/null; then
+        echo "WARNING: $other is running. Two firewall managers on one machine conflict; disable it with: systemctl disable --now $other"
+    fi
+done
+
+if has_systemd; then
+    cp "$APP/install/zonegate.service" "$UNIT"
+    systemctl daemon-reload
+    systemctl enable zonegate >/dev/null 2>&1
+    systemctl restart zonegate
+    sleep 3
+    echo
+    echo "ZoneGate is running and will start at boot."
+    echo "Open https://<this machine's address>:8443/ in a browser."
+    journalctl -u zonegate -n 20 --no-pager 2>/dev/null | grep -F "password:" | tail -1 || true
+    echo "(First start only: the admin password is printed above and in 'journalctl -u zonegate'.)"
+else
+    echo
+    echo "Installed. This system has no systemd, so start it yourself:"
+    echo "  cd $APP && python3 -m zonegate run"
+fi
