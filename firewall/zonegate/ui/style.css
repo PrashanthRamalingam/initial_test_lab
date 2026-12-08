@@ -44,6 +44,7 @@ p { margin: 0 0 10px; }
 }
 .brand { font-weight: 700; letter-spacing: .2px; }
 .brand span { font-weight: 400; margin-left: 6px; }
+.brand .product-name { font-weight: 700; margin-left: 0; }
 .btn.nav-toggle { display: none; }
 .layout { flex: 1; display: flex; min-height: 0; }
 .nav {
@@ -160,3 +161,5 @@ pre {
   .form-grid { grid-template-columns: 1fr; }
   #logout { display: none; }
 }
+
+.bar { height: 10px; border-radius: 5px; background: var(--accent, #0f766e); opacity: .75; }

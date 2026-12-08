@@ -1,38 +1,49 @@
 # ZoneGate
 
 A small-business firewall for Linux with a web interface. "ZoneGate" is a
-working name; change it before you sell anything.
+working name: pick your own before you sell anything (see
+[docs/NAMING.md](docs/NAMING.md); the name is one line in
+`zonegate/vendor.json`).
 
 It is a real firewall: packets are filtered by the Linux kernel (nftables with
-connection tracking), and ZoneGate is everything an administrator works with
-on top of that — policy, services, VPN, logging and the web interface.
+connection tracking). This project is everything an administrator works with
+on top of that: rules, services, VPN, users, updates, logging and the web
+interface.
 
-![Security policy page](docs/security-policy.png)
+![Access rules page](docs/access-rules.png)
 
-## What version 0.2 does
+## What version 0.3 does
 
 | Area | What you get |
 |---|---|
-| Quick setup | One form builds a standard office policy: inside and outside zones, internet access, address hiding, DHCP, DNS, management locked to the office. |
-| Zones and security policy | Ordered rules by zone, address and service; allow, deny or reject. Same-zone traffic is allowed, cross-zone traffic is denied unless a rule allows it. |
+| Quick setup | One form builds a standard office rule set: inside and outside zones, internet access, address hiding, DHCP, DNS, management locked to the office. |
+| Zones and access rules | Ordered rules by zone, address and service; allow, deny or reject. Same-zone traffic is allowed, cross-zone traffic is denied unless a rule allows it. |
+| Users | Rules for people and groups. A person is recognised by a fixed address, a VPN user of the same name, or a sign-in page the firewall serves. The traffic log shows the user. |
+| Applications | Named internet services (28 ready-made, or your own) defined by their domains. Block one for everyone by name, or use it in a rule. |
+| Schedules and expiry | A rule can apply only at set days and hours, and can stop working on a date. |
 | NAT | Source NAT (interface or fixed address), destination NAT with port translation, exceptions. |
+| Attack protection | Packets with a forged source address are dropped (reverse-path check, on by default). New connections per source address can be limited per zone. |
 | DHCP | Address pools per interface, fixed addresses by MAC, lease list. |
 | DNS and web filter | DNS for chosen zones, local names, domain block and allow lists, downloaded block lists. |
 | IP blocklist | Manual entries, downloaded threat lists and whole countries, dropped before any other rule. Downloaded lists can never block private networks. |
+| Free threat lists | A built-in catalogue of public lists, each labelled with its licence, refreshed daily. |
 | Remote-access VPN | WireGuard. Add a user and hand over a QR code or file. Users can be disabled or removed. |
-| Commit model | Edits go to a candidate configuration and take effect only on commit, as one transaction. |
-| Trial commits | A commit can be provisional: unless confirmed in time, the previous policy and services return by themselves. |
-| Versions and backup | Every commit is saved and can be reloaded; configuration export and import. |
-| Policy test | Describe a connection and see which NAT and security rules it would hit. |
-| Traffic log | One record per new connection that hits a logging rule, read straight from the kernel. |
-| Checks | Refuses invalid configurations; warns about shadowed rules, allow-everything rules, open management access. |
+| Software updates | The firewall checks the vendor's address daily and installs signed updates on request or automatically. A bad update is refused or rolled back. |
+| Draft and apply | Edits go to a draft and take effect only when applied, as one transaction. |
+| Trial apply | A change can be applied on trial: unless confirmed in time, the previous rules and services return by themselves. |
+| History and backup | Every applied configuration is saved and can be reloaded; configuration export and import. |
+| Rule tester | Describe a connection (optionally a user and an application) and see which rules it would hit. |
+| Traffic log and insights | One record per new connection that hits a logging rule; busiest and most-blocked sources, services, users and rules. |
+| System health | Uptime, load, memory, storage, open connections and link state on the dashboard. |
+| Checks | Refuses invalid configurations; warns about shadowed rules, expired rules, allow-everything rules, open management access. |
 | Accounts | Administrator and read-only roles, two-factor sign-in (authenticator app), login lockout, audit log. |
-| Management | HTTPS with session cookies and CSRF protection. |
 
-Not in this version: intrusion prevention, application identification, IPv6
-policy (IPv6 is blocked), high availability, site-to-site VPN, bandwidth
-control, and configuring interface addresses and routes (set those with the
-operating system for now).
+Not in this version: intrusion prevention and virus scanning, recognising
+applications by inspecting their traffic, decrypting HTTPS, IPv6 rules (IPv6
+is blocked), high availability, site-to-site VPN, bandwidth control, and
+configuring interface addresses and routes (set those with the operating
+system for now). [docs/COMPARISON.md](docs/COMPARISON.md) sets this against
+the big vendors feature by feature.
 
 ## Try the interface safely (any computer with Python 3.8+)
 
@@ -52,34 +63,81 @@ system's network settings first, then:
 
     sudo sh install/install.sh
 
-The installer adds the packages ZoneGate uses (nftables, dnsmasq, WireGuard
-tools, qrencode), copies it to `/opt/zonegate`, and starts it at boot. It
-prints the web address and the first admin password. Sign in, open **Quick
-setup**, then commit with a trial commit and press "Keep changes".
+The installer adds the packages the firewall uses (nftables, dnsmasq,
+WireGuard tools, qrencode), switches on automatic security updates for the
+operating system (`--no-os-updates` to skip), copies the program to
+`/opt/zonegate`, and starts it at boot. It prints the web address and the
+first admin password. Sign in, open **Quick setup**, then apply on trial and
+press "Keep changes".
 
 `sudo sh install/install.sh --remove` uninstalls it and leaves your
 configuration in `/var/lib/zonegate`.
 
 Things to know:
 
-- Starting ZoneGate takes effect at once. Until your first commit it loads a
-  default policy: the web interface, SSH and ping are reachable, every other
-  inbound connection to the machine is blocked, and nothing passes through it.
-- If the manager process stops, the last committed rules stay loaded. The
+- Starting the firewall takes effect at once. Until you first apply a
+  configuration it loads a default: the web interface, SSH and ping are
+  reachable, every other inbound connection to the machine is blocked, and
+  nothing passes through it.
+- If the manager process stops, the last applied rules stay loaded. The
   firewall keeps enforcing; it does not fail open. `sudo python3 -m zonegate
   flush` (run in `/opt/zonegate`) removes the rules deliberately.
-- ZoneGate owns one nftables table, `inet zonegate`, and touches nothing else.
-  Do not run ufw, firewalld or Docker's firewall rules on the same machine.
-- Security rules see the destination **after** destination NAT, so write them
+- It owns one nftables table, `inet zonegate`, and touches nothing else. Do
+  not run ufw, firewalld or Docker's firewall rules on the same machine.
+- Access rules see the destination **after** destination NAT, so write them
   against the real server address.
 - VPN: put the VPN interface (`wg0`) in a zone and write rules from that zone,
   or VPN users connect but reach nothing. Forward the VPN's UDP port to the
   firewall if it sits behind another router.
-- The web filter works by DNS. A device that uses another DNS server bypasses
-  it; block outbound DNS from the office in the security policy to close that.
+- The web filter and applications work through DNS. A device that uses
+  another DNS server, or DNS hidden inside HTTPS, bypasses them; block
+  outbound DNS from the office with an access rule to close the first gap.
+- An application rule matches addresses that devices have recently looked
+  up. Services that share addresses with others cannot be told apart that
+  way, so prefer blocking by name and use application rules to allow or log.
+- A sign-in ties a person to an address for a number of hours. If another
+  device takes over that address in that time, it inherits the access. Use
+  short sign-in times on networks with many visiting devices.
+- The sign-in page is served on port 8444 with the firewall's own
+  certificate; browsers warn until you install a trusted certificate
+  (`--cert`/`--key`).
+- Schedules use the firewall's clock and time zone. Set both correctly.
+- Anti-spoofing drops traffic that arrives on an interface the firewall
+  would not use to reach its source. Switch it off under Settings if you
+  have two internet lines with asymmetric routing.
 - A configuration export does not contain passwords or the firewall's VPN
   key. Back up `/var/lib/zonegate` to keep those.
 - Lost the password: `cd /opt/zonegate && sudo python3 -m zonegate passwd admin`.
+
+## Updates
+
+Three things keep themselves current:
+
+1. **Threat lists** are downloaded every day (see below).
+2. **The operating system** installs its own security updates
+   (unattended-upgrades, set up by the installer).
+3. **The firewall software** updates from an address you, the vendor, control.
+
+To publish software updates you need a signing key and somewhere to host
+three small files over HTTPS (a GitHub release works):
+
+    python3 tools/release.py keygen ~/release-key.txt        # once; keep it secret and backed up
+    python3 tools/release.py set --product "YourName" \
+        --url https://example.com/updates/latest.json --public-key <key printed by keygen>
+    # ...change the code, raise the version in zonegate/__init__.py...
+    python3 tools/release.py build ~/release-key.txt --notes "What changed"
+    python3 tools/release.py verify dist                     # checks it the way a firewall will
+
+Upload `latest.json`, `latest.json.sig` and the package from `dist/` to the
+update address. Firewalls built from this folder then find the update within
+a day, or at once with **Updates > Check now**.
+
+A firewall installs an update only if the signature matches a key in its
+`vendor.json`, the version is newer, the package matches its signed hash and
+holds nothing but program files, and the new version passes its self-test.
+The previous version is kept; if the new one fails to start twice, the
+launcher puts the old one back. Never put the signing key in a repository or
+on a firewall: whoever holds it can update every firewall you sold.
 
 ## Downloaded lists
 
@@ -89,22 +147,24 @@ lists** card on those two pages offers well-known public lists with one
 click, each labelled with its licence. None is switched on by default. Lists
 marked "OK to sell with" have a licence that allows commercial use; for the
 ones marked "Check terms", **read the publisher's terms before you make the
-list part of a product you sell**. You can also enter any other list address. Country blocking downloads one list per
-country from the address in the configuration (`blocklist.country_url`).
+list part of a product you sell**. You can also enter any other list address.
+Country blocking downloads one list per country from the address in the
+configuration (`blocklist.country_url`).
 
 ## Tests
 
     python3 -m unittest tests.test_unit                 # anywhere, no root
+    sudo python3 -m unittest tests.test_update          # signed updates
     sudo python3 -m unittest tests.test_integration     # Linux, root
 
 The integration test builds four isolated network stacks on one machine
-(inside client, DMZ server, internet host, firewall), starts ZoneGate in the
-firewall one and sends real traffic through it. It checks:
+(inside client, DMZ server, internet host, firewall), starts the firewall in
+one of them and sends real traffic through it. It checks:
 
 - allow, drop and reject; source and destination NAT
 - management reachable only from the inside
 - the traffic log and rule counters
-- automatic rollback of an unconfirmed commit, and recovery from locking
+- automatic rollback of an unconfirmed change, and recovery from locking
   yourself out
 - a full DHCP exchange (fixed and pool addresses) and the lease list
 - DNS local names, blocked domains, allow-list exceptions, and that an
@@ -113,32 +173,54 @@ firewall one and sends real traffic through it. It checks:
   that private networks are never blocked
 - a real WireGuard tunnel from the "internet" host to the inside server, and
   that disabling the user cuts it off
+- forged source addresses are dropped; a burst of connections from one
+  outside address is cut down while other zones are unaffected
+- scheduled rules apply only inside their hours and days; an expired rule
+  stops matching
+- an application rule matches once a device has looked the name up, survives
+  a reload, and blocking by name refuses the lookup
+- a user signs in at the sign-in page and gets their group's access at once;
+  other devices do not; the log names the user; signing out removes it;
+  wrong passwords lock the address out; the page is closed to the internet
 - that rules stay loaded when the manager stops
 
-Set `ZONEGATE_ROOT=/opt/zonegate` to run the same test against an installed
-copy.
+The update test runs an installed copy for real and checks that it installs
+a signed newer version and restarts into it, refuses forged or altered
+packages, and returns to the previous version when an update will not start.
+
+Set `ZONEGATE_ROOT=/opt/zonegate` to run the integration test against an
+installed copy.
 
 What the tests do not cover: real network cards and switches, performance
-under load, the systemd service on a booted machine, and downloading lists
-from the internet. Test those on your own hardware.
+under load, the systemd service on a booted machine, the operating system's
+own update timers, and downloading from the internet (apart from one real
+list download checked by hand). Test those on your own hardware.
 
 ## Layout
 
     zonegate/model.py      configuration shape, object resolution, validation
     zonegate/compiler.py   configuration -> one atomic nftables ruleset
-    zonegate/engine.py     candidate/running, commit, trial commit, versions
+    zonegate/engine.py     draft/live, apply, trial apply, history
     zonegate/services.py   DHCP and DNS (dnsmasq) supervision
-    zonegate/feeds.py      downloaded domain and address lists
+    zonegate/feeds.py      downloaded domain and address lists, list catalogue
+    zonegate/apps.py       ready-made applications
+    zonegate/identity.py   users behind addresses, sign-ins
+    zonegate/portal.py     the sign-in page
     zonegate/vpn.py        WireGuard interface, users, profiles
-    zonegate/matcher.py    policy test
+    zonegate/matcher.py    rule tester
     zonegate/nflog.py      traffic log reader (kernel NFLOG over netlink)
-    zonegate/auth.py       accounts, roles, two-factor, sessions
+    zonegate/health.py     machine facts for the dashboard
+    zonegate/auth.py       administrator accounts, roles, two-factor, sessions
+    zonegate/updater.py    signed software updates
+    zonegate/ed25519.py    signature checking
+    zonegate/vendor.json   product name, update address, update keys
     zonegate/server.py     HTTPS API and static interface
     zonegate/ui/           web interface (plain JavaScript)
-    install/               installer and systemd unit
+    install/               installer, launcher and systemd unit
+    tools/release.py       vendor tool: signing key and update packages
 
-ZoneGate itself uses only the Python standard library. It drives nftables,
-dnsmasq and WireGuard, which are separate open-source programs.
+The program itself uses only the Python standard library. It drives nftables,
+dnsmasq and WireGuard, which the installer adds.
 
 ## Before selling it
 
@@ -147,17 +229,19 @@ dnsmasq and WireGuard, which are separate open-source programs.
 - Decide your licensing position with a lawyer. This code is original, but an
   appliance also ships Linux, dnsmasq and other open-source software whose
   licences (mostly GPL) require you to offer their source code.
-- Use your own product name, logo and interface design.
-- Customers will expect updates and support. Plan how you will deliver
-  security fixes before the first sale.
+- Use your own product name, logo and interface design, and have the name
+  checked ([docs/NAMING.md](docs/NAMING.md)).
+- Customers will expect updates and support. Set up your signing key and
+  update address before the first sale.
 
 ## Roadmap to a complete product
 
-1. Intrusion prevention (Suricata inline) with a threat log.
+1. Intrusion prevention (Suricata inline) with a threat log, then file and
+   virus checks.
 2. Interface, VLAN, WAN (DHCP/PPPoE) and routing configuration from the web
    interface, so no Linux knowledge is needed.
-3. Dashboards and reports: traffic charts, top users and sites, email alerts.
-4. Signed update packages, licence keys and an installable appliance image.
+3. Reports and alerts by email; longer log history.
+4. Licence keys and an installable appliance image.
 5. Site-to-site VPN, dual-WAN failover, bandwidth control.
-6. Application identification, IPv6 policy, high availability.
+6. Directory sign-in (Active Directory/LDAP), IPv6 rules, high availability.
 7. Central management of many firewalls.
