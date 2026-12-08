@@ -1,0 +1,357 @@
+"""Unit tests: run anywhere, no root needed.   python3 -m unittest tests.test_unit"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from zonegate import model  # noqa: E402
+from zonegate.auth import Auth, hash_password, verify_password  # noqa: E402
+from zonegate.compiler import compile_ruleset  # noqa: E402
+from zonegate.engine import CommitError, DryRunBackend, Engine  # noqa: E402
+from zonegate.matcher import trace  # noqa: E402
+from zonegate.nflog import TrafficLog, decode_packet, A_PAYLOAD, A_PREFIX  # noqa: E402
+from zonegate.server import build_server  # noqa: E402
+
+
+def sample():
+    cfg = model.default_config()
+    cfg["zones"] = [
+        {"name": "inside", "interfaces": ["in0"]},
+        {"name": "outside", "interfaces": ["out0"]},
+        {"name": "dmz", "interfaces": ["dmz0"]},
+    ]
+    cfg["addresses"] = [{"name": "web-srv", "value": "10.2.0.10"}, {"name": "lan", "value": "10.1.0.0/24"}]
+    cfg["address_groups"] = [{"name": "internal", "members": ["lan", "web-srv"]}]
+    cfg["security_rules"] = [
+        {"name": "web-out", "from": ["inside"], "to": ["outside"], "source": ["lan"],
+         "service": ["http", "https"], "action": "allow"},
+        {"name": "publish-web", "from": ["outside"], "to": ["dmz"], "destination": ["web-srv"],
+         "service": ["http"], "action": "allow"},
+    ]
+    cfg["nat_rules"] = [
+        {"name": "internet", "type": "source", "from": ["inside"], "to": ["outside"]},
+        {"name": "pub-web", "type": "destination", "from": ["outside"], "destination": ["203.0.113.1"],
+         "service": ["tcp/8080"], "translation": {"address": "10.2.0.10", "port": 80}},
+    ]
+    cfg["system"]["mgmt"]["allow_zones"] = ["inside"]
+    return model.normalize(cfg)
+
+
+class ModelTests(unittest.TestCase):
+    def test_sample_is_valid(self):
+        errors, warnings = model.validate(sample())
+        self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
+
+    def test_address_forms(self):
+        self.assertEqual(model.parse_address("10.0.0.1"), (167772161, 167772161))
+        self.assertEqual(model.parse_address("10.0.0.7/24"), (167772160, 167772415))
+        self.assertEqual(model.parse_address("10.0.0.1-10.0.0.3"), (167772161, 167772163))
+        for bad in ("10.0.0.300", "hello", "10.0.0.9-10.0.0.1", "fe80::1", ""):
+            with self.assertRaises(model.ConfigError):
+                model.parse_address(bad)
+
+    def test_overlapping_addresses_merge(self):
+        ranges = model.merge_ranges([model.parse_address(a) for a in ("10.0.0.0/24", "10.0.0.5", "10.0.1.0/24")])
+        self.assertEqual(model.address_elements(ranges), ["10.0.0.0/23"])
+
+    def test_ports(self):
+        self.assertEqual(model.parse_ports("80,443,8000-8100,81"), [(80, 81), (443, 443), (8000, 8100)])
+        self.assertEqual(model.parse_ports(""), [(0, 65535)])
+        for bad in ("70000", "abc", "90-80"):
+            with self.assertRaises(model.ConfigError):
+                model.parse_ports(bad)
+
+    def errors_of(self, mutate):
+        cfg = sample()
+        mutate(cfg)
+        return " | ".join(e["message"] for e in model.validate(model.normalize(cfg))[0])
+
+    def test_rejects_bad_input(self):
+        self.assertIn("unknown zone", self.errors_of(lambda c: c["security_rules"][0].update({"from": ["nowhere"]})))
+        self.assertIn("unknown address", self.errors_of(lambda c: c["security_rules"][0].update({"source": ["ghost"]})))
+        self.assertIn("unknown service", self.errors_of(lambda c: c["security_rules"][0].update({"service": ["gopher"]})))
+        self.assertIn("duplicate", self.errors_of(lambda c: c["zones"].append({"name": "inside"})))
+        self.assertIn("already in zone", self.errors_of(lambda c: c["zones"][1].update({"interfaces": ["in0"]})))
+        self.assertIn("invalid interface", self.errors_of(lambda c: c["zones"][0].update({"interfaces": ['x" accept; #']})))
+        self.assertIn("name must be", self.errors_of(lambda c: c["security_rules"][0].update({"name": 'a" drop'})))
+        self.assertIn("loop", self.errors_of(lambda c: c["address_groups"][0].update({"members": ["internal"]})))
+        self.assertIn("lock you out", self.errors_of(lambda c: c["zones"][0].update({"interfaces": []})))
+        self.assertIn("specific original destination", self.errors_of(lambda c: c["nat_rules"][1].update({"destination": ["any"]})))
+        self.assertIn("TCP only or UDP only", self.errors_of(lambda c: c["nat_rules"][1].update({"service": ["any"]})))
+
+    def test_shadowed_rule_warning(self):
+        cfg = sample()
+        cfg["security_rules"].append(
+            {"name": "late", "from": ["inside"], "to": ["outside"], "source": ["10.1.0.5"],
+             "service": ["tcp/443"], "action": "deny"})
+        warnings = model.validate(model.normalize(cfg))[1]
+        self.assertTrue(any("shadowed by earlier rule 'web-out'" in w["message"] for w in warnings))
+
+    def test_normalize_drops_junk(self):
+        cfg = model.normalize({"zones": [{"name": "a", "evil": 1}, "junk"], "bogus": True})
+        self.assertEqual(cfg["zones"], [{"name": "a", "interfaces": [], "description": ""}])
+        self.assertNotIn("bogus", cfg)
+        with self.assertRaises(model.ConfigError):
+            model.normalize([])
+
+
+class CompilerTests(unittest.TestCase):
+    def test_ruleset_contents(self):
+        text, notes = compile_ruleset(sample(), 8443)
+        self.assertEqual(notes, [])
+        self.assertIn('iifname { "in0" } oifname { "out0" } ip saddr { 10.1.0.0/24 } tcp dport { 80, 443 }', text)
+        self.assertIn('log prefix "ZG|web-out|allow " group 73 counter accept comment "rule:web-out"', text)
+        self.assertIn("dnat ip to 10.2.0.10:80", text)
+        self.assertIn('oifname { "out0" } iifname { "in0" } counter masquerade', text)
+        self.assertIn('iifname { "in0" } tcp dport { 8443, 22 } counter accept comment "sys:management"', text)
+        self.assertIn("policy drop", text)
+        self.assertLess(text.index("rule:web-out"), text.index("rule:publish-web"))
+        self.assertLess(text.index("rule:publish-web"), text.index("sys:interzone-default"))
+
+    def test_disabled_and_unzoned_rules_are_left_out(self):
+        cfg = sample()
+        cfg["security_rules"][0]["enabled"] = False
+        cfg["zones"][2]["interfaces"] = []
+        text, notes = compile_ruleset(cfg, 8443)
+        self.assertNotIn("rule:web-out", text)
+        self.assertNotIn("rule:publish-web", text)
+        self.assertTrue(any("publish-web" in n for n in notes))
+
+    @unittest.skipUnless(shutil.which("nft") and os.geteuid() == 0, "needs nft and root")
+    def test_nft_accepts_ruleset(self):
+        cfg = sample()
+        cfg["security_rules"].append(
+            {"name": "mixed", "from": ["any"], "to": ["dmz"], "source": ["10.1.0.1-10.1.0.9", "internal"],
+             "service": ["dns-udp", "ping", "tcp/1-65535"], "action": "reject", "log": False})
+        cfg["nat_rules"].append({"name": "static", "type": "source", "from": ["dmz"], "to": ["outside"],
+                                 "translation": {"mode": "static", "address": "203.0.113.9"}})
+        cfg = model.normalize(cfg)
+        self.assertEqual(model.validate(cfg)[0], [])
+        text, _ = compile_ruleset(cfg, 8443)
+        proc = subprocess.run(["unshare", "-n", "nft", "-c", "-f", "-"], input=text, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class MatcherTests(unittest.TestCase):
+    def run_trace(self, **kw):
+        base = {"from": "inside", "to": "outside", "source": "10.1.0.10", "destination": "198.51.100.7",
+                "protocol": "tcp", "port": 443}
+        base.update(kw)
+        return trace(sample(), base)
+
+    def test_allowed_with_source_nat(self):
+        r = self.run_trace()
+        self.assertEqual((r["verdict"], r["rule"]), ("allow", "web-out"))
+        self.assertTrue(any("Source NAT: rule 'internet'" in s for s in r["steps"]))
+
+    def test_default_deny(self):
+        self.assertEqual(self.run_trace(port=22)["rule"], "interzone-default")
+        self.assertEqual(self.run_trace(source="10.9.9.9")["verdict"], "deny")
+
+    def test_intrazone_default_allow(self):
+        r = self.run_trace(to="inside", destination="10.1.0.20", port=22)
+        self.assertEqual((r["verdict"], r["rule"]), ("allow", "intrazone-default"))
+
+    def test_destination_nat_then_policy(self):
+        r = self.run_trace(**{"from": "outside", "to": "dmz", "source": "198.51.100.7",
+                              "destination": "203.0.113.1", "port": 8080})
+        self.assertEqual((r["verdict"], r["rule"]), ("allow", "publish-web"))
+        self.assertEqual(r["final"], {"destination": "10.2.0.10", "port": 80})
+
+    def test_bad_input(self):
+        with self.assertRaises(model.ConfigError):
+            self.run_trace(source="not-an-ip")
+        with self.assertRaises(model.ConfigError):
+            self.run_trace(**{"from": "mars"})
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.backend = DryRunBackend()
+        self.engine = Engine(self.dir, self.backend)
+
+    def test_commit_persists_and_versions(self):
+        self.engine.set_candidate(sample())
+        self.assertTrue(self.engine.pending())
+        self.engine.commit("admin", "first")
+        self.assertFalse(self.engine.pending())
+        self.assertIn("rule:web-out", self.backend.applied)
+        self.assertEqual(self.engine.versions()[0]["comment"], "first")
+        again = Engine(self.dir, DryRunBackend())
+        self.assertEqual(again.running, self.engine.running)
+        self.assertTrue(again.boot())
+
+    def test_invalid_candidate_is_never_applied(self):
+        cfg = sample()
+        cfg["security_rules"][0]["from"] = ["nowhere"]
+        self.engine.set_candidate(cfg)
+        with self.assertRaises(CommitError):
+            self.engine.commit("admin")
+        self.assertEqual(self.backend.applied, "")
+
+    def test_unconfirmed_commit_rolls_back(self):
+        self.engine.set_candidate(sample())
+        self.engine.commit("admin", "base")
+        cfg = sample()
+        cfg["security_rules"].append({"name": "extra", "from": ["dmz"], "to": ["outside"], "action": "allow"})
+        self.engine.set_candidate(cfg)
+        self.engine.commit("admin", "trial", confirm_seconds=1)
+        self.assertIn("rule:extra", self.backend.applied)
+        with self.assertRaises(CommitError):
+            self.engine.commit("admin", "second while waiting")
+        time.sleep(1.6)
+        self.assertNotIn("rule:extra", self.backend.applied)
+        self.assertIsNone(self.engine.provisional)
+        self.assertTrue(self.engine.pending())  # the edit is kept for fixing
+        self.assertEqual(len(self.engine.versions()), 1)
+
+    def test_confirmed_commit_stays(self):
+        self.engine.set_candidate(sample())
+        self.engine.commit("admin", "trial", confirm_seconds=1)
+        self.engine.confirm("admin")
+        time.sleep(1.4)
+        self.assertIn("rule:web-out", self.backend.applied)
+        self.assertEqual(Engine(self.dir, DryRunBackend()).running, self.engine.running)
+
+    def test_diff_and_load_version(self):
+        self.engine.set_candidate(sample())
+        self.engine.commit("admin", "v1")
+        cfg = sample()
+        cfg["security_rules"].reverse()
+        del cfg["addresses"][1]
+        cfg["security_rules"][1]["source"] = ["any"]
+        self.engine.set_candidate(cfg)
+        kinds = {(c["kind"], c["what"]) for c in self.engine.diff()["changes"]}
+        self.assertIn(("reordered", "Security rule order"), kinds)
+        self.assertIn(("removed", "Address"), kinds)
+        self.engine.load_version(1)
+        self.assertFalse(self.engine.pending())
+
+
+class AuthTests(unittest.TestCase):
+    def test_hash_roundtrip(self):
+        record = hash_password("correct horse battery")
+        self.assertTrue(verify_password("correct horse battery", record))
+        self.assertFalse(verify_password("wrong", record))
+
+    def test_login_lockout(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        auth = Auth(d)
+        first = auth.ensure_admin()
+        self.assertIsNone(auth.ensure_admin())
+        self.assertEqual(os.stat(os.path.join(d, "users.json")).st_mode & 0o777, 0o600)
+        for _ in range(5):
+            self.assertIsNone(auth.login("admin", "nope", "1.2.3.4")[0])
+        token, problem = auth.login("admin", first, "1.2.3.4")
+        self.assertIsNone(token)
+        self.assertIn("too many", problem)
+        token, _ = auth.login("admin", first, "5.6.7.8")
+        self.assertTrue(auth.session(token))
+        auth.logout(token)
+        self.assertIsNone(auth.session(token))
+
+
+class LogDecodeTests(unittest.TestCase):
+    def test_decode_tcp_packet(self):
+        ip = bytes([0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0, 10, 1, 0, 10, 203, 0, 113, 50])
+        tcp = (51000).to_bytes(2, "big") + (443).to_bytes(2, "big") + b"\0" * 16
+        rec = decode_packet({A_PREFIX: b"ZG|web-out|allow \0", A_PAYLOAD: ip + tcp})
+        self.assertEqual((rec["rule"], rec["action"], rec["proto"]), ("web-out", "allow", "tcp"))
+        self.assertEqual((rec["src"], rec["dst"], rec["sport"], rec["dport"]), ("10.1.0.10", "203.0.113.50", 51000, 443))
+        self.assertIsNone(decode_packet({A_PREFIX: b"other", A_PAYLOAD: ip}))
+
+
+class ApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        cls.engine = Engine(cls.dir, DryRunBackend())
+        cls.auth = Auth(cls.dir)
+        cls.password = cls.auth.ensure_admin()
+        cls.httpd = build_server(cls.engine, cls.auth, TrafficLog(73), "127.0.0.1", 0)
+        cls.base = "http://127.0.0.1:%d" % cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        shutil.rmtree(cls.dir, True)
+
+    def call(self, method, path, body=None, cookie="", csrf=""):
+        req = urllib.request.Request(self.base + path, method=method,
+                                     data=json.dumps(body).encode() if body is not None else None)
+        if cookie:
+            req.add_header("Cookie", cookie)
+        if csrf:
+            req.add_header("X-ZG-CSRF", csrf)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as res:
+                return res.status, json.loads(res.read() or b"{}"), res.headers
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read() or b"{}"), exc.headers
+
+    def login(self):
+        status, data, headers = self.call("POST", "/api/login", {"username": "admin", "password": self.password})
+        self.assertEqual(status, 200)
+        cookie = headers["Set-Cookie"].split(";")[0]
+        self.assertIn("HttpOnly", headers["Set-Cookie"])
+        self.assertIn("SameSite=Strict", headers["Set-Cookie"])
+        return cookie, data["csrf"]
+
+    def test_requires_login(self):
+        for path in ("/api/status", "/api/config", "/api/logs", "/api/ruleset"):
+            self.assertEqual(self.call("GET", path)[0], 401)
+        self.assertEqual(self.call("POST", "/api/commit", {})[0], 401)
+        self.assertEqual(self.call("POST", "/api/login", {"username": "admin", "password": "bad"})[0], 401)
+
+    def test_csrf_required_for_writes(self):
+        cookie, csrf = self.login()
+        self.assertEqual(self.call("POST", "/api/revert", {}, cookie)[0], 403)
+        self.assertEqual(self.call("POST", "/api/revert", {}, cookie, "wrong")[0], 403)
+        self.assertEqual(self.call("POST", "/api/revert", {}, cookie, csrf)[0], 200)
+
+    def test_edit_commit_flow(self):
+        cookie, csrf = self.login()
+        status, data, _ = self.call("PUT", "/api/config/candidate", sample(), cookie, csrf)
+        self.assertEqual((status, data["errors"]), (200, []))
+        self.assertTrue(self.call("GET", "/api/status", cookie=cookie)[1]["pending"])
+        status, data, _ = self.call("POST", "/api/test", {"from": "inside", "to": "outside", "source": "10.1.0.10",
+                                                          "destination": "8.8.8.8", "protocol": "tcp", "port": 443},
+                                    cookie, csrf)
+        self.assertEqual((status, data["rule"]), (200, "web-out"))
+        self.assertEqual(self.call("POST", "/api/commit", {"comment": "api"}, cookie, csrf)[0], 200)
+        self.assertFalse(self.call("GET", "/api/status", cookie=cookie)[1]["pending"])
+        self.assertIn("rule:web-out", self.call("GET", "/api/ruleset", cookie=cookie)[1]["text"])
+        bad = sample()
+        bad["security_rules"][0]["to"] = ["nowhere"]
+        self.call("PUT", "/api/config/candidate", bad, cookie, csrf)
+        status, data, _ = self.call("POST", "/api/commit", {}, cookie, csrf)
+        self.assertEqual(status, 400)
+        self.assertTrue(data["errors"])
+        self.call("POST", "/api/revert", {}, cookie, csrf)
+
+    def test_static_and_headers(self):
+        with urllib.request.urlopen(self.base + "/", timeout=5) as res:
+            self.assertIn("default-src 'self'", res.headers["Content-Security-Policy"])
+            self.assertIn(b"ZoneGate", res.read())
+        self.assertEqual(self.call("GET", "/../../etc/passwd")[0], 404)
+        self.assertEqual(self.call("GET", "/api/nope")[0], 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

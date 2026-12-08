@@ -1,0 +1,14 @@
+[Unit]
+Description=ZoneGate firewall manager
+After=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/zonegate
+ExecStart=/usr/bin/python3 -m zonegate --data /var/lib/zonegate run --listen 0.0.0.0:8443
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZoneGate Firewall</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form id="login-form" class="login-card">
+    <h1>ZoneGate</h1>
+    <p class="muted">Sign in to manage this firewall.</p>
+    <label>User name<input id="login-user" autocomplete="username" value="admin" required></label>
+    <label>Password<input id="login-pass" type="password" autocomplete="current-password" required></label>
+    <p id="login-error" class="error-text"></p>
+    <button class="btn primary" type="submit">Sign in</button>
+  </form>
+</div>
+
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <button id="nav-toggle" class="btn ghost nav-toggle" aria-label="Menu">&#9776;</button>
+    <div class="brand">ZoneGate <span id="host" class="muted"></span></div>
+    <span id="mode-badge" class="badge warn hidden">Dry run</span>
+    <div class="spacer"></div>
+    <a id="pending" class="badge warn hidden" href="#commit">Uncommitted changes</a>
+    <a class="btn primary" href="#commit">Commit</a>
+    <button id="logout" class="btn ghost">Sign out</button>
+  </header>
+  <div id="banner" class="banner hidden"></div>
+  <div class="layout">
+    <nav id="nav" class="nav">
+      <a href="#dashboard">Dashboard</a>
+      <div class="nav-group">Network</div>
+      <a href="#zones">Zones</a>
+      <div class="nav-group">Objects</div>
+      <a href="#addresses">Addresses</a>
+      <a href="#services">Services</a>
+      <div class="nav-group">Policies</div>
+      <a href="#security">Security</a>
+      <a href="#nat">NAT</a>
+      <a href="#test">Policy test</a>
+      <div class="nav-group">Monitor</div>
+      <a href="#logs">Traffic log</a>
+      <div class="nav-group">Device</div>
+      <a href="#commit">Commit &amp; versions</a>
+      <a href="#settings">Settings</a>
+    </nav>
+    <main id="main" class="main"></main>
+  </div>
+</div>
+
+<dialog id="dialog" class="dialog"></dialog>
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>

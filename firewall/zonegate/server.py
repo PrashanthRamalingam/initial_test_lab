@@ -1,0 +1,274 @@
+"""Management web server: JSON API plus the static web interface."""
+
+import json
+import os
+import socket
+import ssl
+import subprocess
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from . import __version__, model
+from .auth import password_problem
+from .engine import CommitError
+from .matcher import trace
+
+UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+}
+MAX_BODY = 2 * 1024 * 1024
+COOKIE = "zg_session"
+
+
+class ApiError(Exception):
+    def __init__(self, status, message, extra=None):
+        super().__init__(message)
+        self.status = status
+        self.extra = extra or {}
+
+
+def system_interfaces():
+    """Interfaces on this machine with their addresses (best effort)."""
+    try:
+        proc = subprocess.run(["ip", "-j", "addr"], capture_output=True, text=True, timeout=5)
+        rows = json.loads(proc.stdout)
+        return [
+            {
+                "name": r.get("ifname", ""),
+                "state": r.get("operstate", ""),
+                "addresses": [
+                    "%s/%s" % (a.get("local"), a.get("prefixlen"))
+                    for a in r.get("addr_info", []) if a.get("family") == "inet"
+                ],
+            }
+            for r in rows if r.get("ifname") != "lo"
+        ]
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        try:
+            return [
+                {"name": name, "state": "", "addresses": []}
+                for _i, name in socket.if_nameindex() if name != "lo"
+            ]
+        except OSError:
+            return []
+
+
+def make_handler(engine, auth, traffic, secure):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "ZoneGate"
+        sys_version = ""
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):  # keep the console quiet
+            pass
+
+        # -- plumbing -------------------------------------------------------
+        def _headers(self, status, ctype, length, extra=None):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            )
+            for key, value in (extra or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+
+        def _json(self, status, data, extra=None):
+            body = json.dumps(data).encode()
+            self._headers(status, "application/json", len(body), extra)
+            self.wfile.write(body)
+
+        def _body(self):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                raise ApiError(400, "bad Content-Length")
+            if length > MAX_BODY:
+                raise ApiError(413, "request too large")
+            if not length:
+                return {}
+            try:
+                data = json.loads(self.rfile.read(length))
+            except ValueError:
+                raise ApiError(400, "request body is not valid JSON")
+            if not isinstance(data, dict):
+                raise ApiError(400, "request body must be a JSON object")
+            return data
+
+        def _token(self):
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == COOKIE:
+                    return value
+            return ""
+
+        def _session(self, write):
+            sess = auth.session(self._token())
+            if not sess:
+                raise ApiError(401, "not signed in")
+            if write and self.headers.get("X-ZG-CSRF") != sess["csrf"]:
+                raise ApiError(403, "missing or wrong CSRF token")
+            return sess
+
+        def _cookie(self, token, max_age):
+            flags = "; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d" % max_age
+            return "%s=%s%s%s" % (COOKIE, token, flags, "; Secure" if secure else "")
+
+        def _dispatch(self, method):
+            url = urlparse(self.path)
+            path, query = url.path, parse_qs(url.query)
+            try:
+                if method == "GET" and path in STATIC:
+                    name, ctype = STATIC[path]
+                    with open(os.path.join(UI_DIR, name), "rb") as fh:
+                        body = fh.read()
+                    self._headers(200, ctype, len(body))
+                    self.wfile.write(body)
+                    return
+                if not path.startswith("/api/"):
+                    raise ApiError(404, "not found")
+                result = self._api(method, path[5:], query)
+                if result is not None:
+                    self._json(200, result)
+            except ApiError as exc:
+                self._json(exc.status, {"error": str(exc), **exc.extra})
+            except (model.ConfigError, CommitError) as exc:
+                self._json(400, {"error": str(exc), "errors": getattr(exc, "errors", [])})
+            except Exception as exc:  # never leak a traceback to the client
+                self._json(500, {"error": "internal error: %s" % type(exc).__name__})
+
+        def do_GET(self):
+            self._dispatch("GET")
+
+        def do_POST(self):
+            self._dispatch("POST")
+
+        def do_PUT(self):
+            self._dispatch("PUT")
+
+        # -- API ------------------------------------------------------------
+        def _api(self, method, route, query):
+            key = (method, route)
+
+            if key == ("POST", "login"):
+                data = self._body()
+                token, problem = auth.login(
+                    str(data.get("username", "")), str(data.get("password", "")), self.client_address[0]
+                )
+                if not token:
+                    engine.audit(str(data.get("username", ""))[:40], "login-failed", self.client_address[0])
+                    raise ApiError(401, problem)
+                sess = auth.session(token)
+                engine.audit(sess["user"], "login", self.client_address[0])
+                self._json(200, {"user": sess["user"], "csrf": sess["csrf"]},
+                           {"Set-Cookie": self._cookie(token, 8 * 3600)})
+                return None
+            if key == ("POST", "logout"):
+                auth.logout(self._token())
+                self._json(200, {"ok": True}, {"Set-Cookie": self._cookie("", 0)})
+                return None
+
+            sess = self._session(write=method != "GET")
+            user = sess["user"]
+
+            if key == ("GET", "session"):
+                return {"user": user, "csrf": sess["csrf"], "version": __version__}
+            if key == ("GET", "status"):
+                status = engine.status()
+                status["traffic_log"] = {"active": traffic.active, "error": traffic.error}
+                status["version"] = __version__
+                return status
+            if key == ("GET", "config"):
+                which = (query.get("which") or ["candidate"])[0]
+                return engine.running if which == "running" else engine.candidate
+            if key == ("PUT", "config/candidate"):
+                errors, warnings = engine.set_candidate(self._body(), user)
+                return {"errors": errors, "warnings": warnings, "config": engine.candidate}
+            if key == ("POST", "revert"):
+                engine.revert(user)
+                return {"ok": True}
+            if key == ("GET", "diff"):
+                return engine.diff()
+            if key == ("POST", "commit"):
+                data = self._body()
+                return engine.commit(user, data.get("comment", ""), data.get("confirm_seconds", 0))
+            if key == ("POST", "commit/confirm"):
+                engine.confirm(user)
+                return {"ok": True}
+            if key == ("GET", "versions"):
+                return {"versions": engine.versions()}
+            if key == ("POST", "versions/load"):
+                engine.load_version(self._body().get("id", 0), user)
+                return {"ok": True}
+            if key == ("GET", "counters"):
+                return {"counters": engine.backend.counters()}
+            if key == ("GET", "logs"):
+                limit = (query.get("limit") or ["200"])[0]
+                return {
+                    "records": traffic.query(int(limit) if limit.isdigit() else 200, (query.get("q") or [""])[0]),
+                    "active": traffic.active,
+                    "error": traffic.error,
+                }
+            if key == ("POST", "test"):
+                data = self._body()
+                which = engine.running if data.get("which") == "running" else engine.candidate
+                errors, _ = model.validate(which)
+                if errors:
+                    raise ApiError(400, "fix the configuration errors before testing", {"errors": errors})
+                return trace(which, data)
+            if key == ("GET", "ruleset"):
+                errors, _ = model.validate(engine.running)
+                return {"text": "" if errors else engine.compile(engine.running)[0]}
+            if key == ("GET", "interfaces"):
+                return {"interfaces": system_interfaces()}
+            if key == ("POST", "password"):
+                data = self._body()
+                new = str(data.get("new", ""))
+                if not auth.check(user, str(data.get("old", ""))):
+                    raise ApiError(400, "current password is wrong")
+                problem = password_problem(new)
+                if problem:
+                    raise ApiError(400, problem)
+                auth.set_password(user, new)
+                engine.audit(user, "password-changed")
+                self._json(200, {"ok": True}, {"Set-Cookie": self._cookie("", 0)})
+                return None
+            raise ApiError(404, "no such API call")
+
+    return Handler
+
+
+def ensure_certificate(data_dir):
+    """Create a self-signed certificate on first start; return (cert, key)."""
+    cert, key = os.path.join(data_dir, "tls-cert.pem"), os.path.join(data_dir, "tls-key.pem")
+    if os.path.exists(cert) and os.path.exists(key):
+        return cert, key
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "825",
+         "-subj", "/CN=zonegate", "-keyout", key, "-out", cert],
+        check=True, capture_output=True, timeout=60,
+    )
+    os.chmod(key, 0o600)
+    return cert, key
+
+
+def build_server(engine, auth, traffic, host, port, cert=None, key=None):
+    handler = make_handler(engine, auth, traffic, secure=bool(cert))
+    httpd = ThreadingHTTPServer((host, port), handler)
+    httpd.daemon_threads = True
+    if cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(cert, key)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    return httpd

@@ -1,0 +1,672 @@
+/* ZoneGate web interface.  Plain JavaScript, no dependencies.
+ * Every edit changes the candidate configuration on the server; nothing
+ * reaches the firewall until the administrator commits. */
+'use strict';
+
+const S = { csrf: '', user: '', status: {}, cand: null, running: null, counters: {}, ifaces: [], timer: null };
+const $ = (sel, el = document) => el.querySelector(sel);
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === false || v == null) continue;
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k in el && k !== 'list') el[k] = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid == null || kid === false) continue;
+    el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+
+async function api(method, path, body) {
+  const opts = { method, headers: { 'X-ZG-CSRF': S.csrf }, credentials: 'same-origin' };
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch('/api/' + path, opts);
+  } catch (e) {
+    throw new Error('The firewall did not answer. Check your connection to the management address.');
+  }
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (res.status === 401 && path !== 'login') { showLogin(); throw new Error('Signed out'); }
+  if (!res.ok) {
+    const err = new Error(data.error || ('Request failed (' + res.status + ')'));
+    err.errors = data.errors || [];
+    throw err;
+  }
+  return data;
+}
+
+function toast(msg, bad) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.className = 'toast' + (bad ? ' bad' : '');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => el.classList.add('hidden'), bad ? 6000 : 2500);
+}
+const fail = e => { if (e.message !== 'Signed out') toast(e.message, true); };
+
+/* ---------- session ---------- */
+function showLogin() {
+  clearInterval(S.timer);
+  $('#app').classList.add('hidden');
+  $('#login').classList.remove('hidden');
+  $('#login-pass').value = '';
+  $('#login-pass').focus();
+}
+
+$('#login-form').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  $('#login-error').textContent = '';
+  try {
+    const r = await api('POST', 'login', { username: $('#login-user').value, password: $('#login-pass').value });
+    S.csrf = r.csrf; S.user = r.user;
+    await start();
+  } catch (e) { $('#login-error').textContent = e.message; }
+});
+$('#logout').addEventListener('click', async () => { try { await api('POST', 'logout'); } catch (e) {} showLogin(); });
+$('#nav-toggle').addEventListener('click', () => $('#nav').classList.toggle('open'));
+window.addEventListener('hashchange', route);
+
+async function boot() {
+  try {
+    const r = await api('GET', 'session');
+    S.csrf = r.csrf; S.user = r.user;
+    await start();
+  } catch (e) { showLogin(); }
+}
+
+async function start() {
+  $('#login').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+  await reload();
+  clearInterval(S.timer);
+  S.timer = setInterval(() => refreshStatus().catch(() => {}), 3000);
+  route();
+}
+
+async function reload() {
+  const [cand, running, ifs] = await Promise.all([
+    api('GET', 'config?which=candidate'), api('GET', 'config?which=running'), api('GET', 'interfaces'),
+  ]);
+  S.cand = cand; S.running = running; S.ifaces = ifs.interfaces;
+  await refreshStatus();
+}
+
+async function refreshStatus() {
+  const before = S.status.provisional_seconds_left;
+  S.status = await api('GET', 'status');
+  $('#host').textContent = S.status.hostname;
+  $('#mode-badge').classList.toggle('hidden', !S.status.dry_run);
+  $('#pending').classList.toggle('hidden', !S.status.pending);
+  const banner = $('#banner');
+  const left = S.status.provisional_seconds_left;
+  banner.replaceChildren();
+  if (left != null) {
+    banner.className = 'banner';
+    banner.append(
+      h('span', {}, 'The new policy is active on trial. It rolls back in ' + left + ' s unless you confirm.'),
+      h('button', { class: 'btn primary small', onclick: confirmCommit }, 'Keep changes'));
+  } else if (S.status.last_error) {
+    banner.className = 'banner bad';
+    banner.append(h('span', {}, S.status.last_error));
+  } else {
+    banner.className = 'banner hidden';
+  }
+  if (before != null && left == null) { await reloadConfigs(); route(); }
+}
+
+async function reloadConfigs() {
+  [S.cand, S.running] = await Promise.all([api('GET', 'config?which=candidate'), api('GET', 'config?which=running')]);
+}
+
+async function confirmCommit() {
+  try { await api('POST', 'commit/confirm'); toast('Changes kept'); await reload(); route(); } catch (e) { fail(e); }
+}
+
+async function saveCand() {
+  try {
+    const r = await api('PUT', 'config/candidate', S.cand);
+    S.cand = r.config;
+    await refreshStatus();
+  } catch (e) { fail(e); }
+  route();
+}
+
+/* ---------- small building blocks ---------- */
+const chips = list => (list || []).map(v => h('span', { class: 'chip' }, v));
+const actionBadge = a => h('span', { class: 'badge ' + a }, a);
+const fmt = n => (n || 0).toLocaleString();
+
+function pageHead(title, sub, ...buttons) {
+  return h('div', { class: 'page-head' },
+    h('div', { class: 'grow' }, h('h1', {}, title), sub && h('p', { class: 'muted' }, sub)),
+    h('div', { class: 'row' }, buttons));
+}
+
+function table(cols, rows, empty) {
+  if (!rows.length) return h('div', { class: 'empty' }, empty || 'Nothing here yet.');
+  return h('div', { class: 'table-wrap' }, h('table', {},
+    h('thead', {}, h('tr', {}, cols.map(c => h('th', {}, c)))),
+    h('tbody', {}, rows)));
+}
+
+function issues(errors, warnings) {
+  const items = [
+    ...(errors || []).map(i => h('li', { class: 'err' }, h('b', {}, i.where + ': '), i.message)),
+    ...(warnings || []).map(i => h('li', { class: 'wrn' }, h('b', {}, i.where + ': '), i.message)),
+  ];
+  return items.length ? h('ul', { class: 'issues' }, items) : null;
+}
+
+/* Token field: pick names from a list or type literals such as 10.0.0.0/24. */
+function tokenField(values, options, placeholder) {
+  const state = [...(values || [])];
+  const listId = 'dl' + Math.random().toString(36).slice(2);
+  const row = h('div', { class: 'row' });
+  const input = h('input', { list: listId, placeholder: placeholder || 'type and press Enter' });
+  const box = h('div', { class: 'tokens' }, row,
+    h('datalist', { id: listId }, options.map(o => h('option', { value: o }))));
+  const draw = () => {
+    row.replaceChildren(
+      ...state.map((v, i) => h('span', { class: 'chip' }, v,
+        h('button', { type: 'button', 'aria-label': 'Remove ' + v, onclick: () => { state.splice(i, 1); draw(); } }, '×'))),
+      input);
+  };
+  const add = () => {
+    for (const part of input.value.split(',')) {
+      const v = part.trim();
+      if (v && !state.includes(v)) {
+        if (v === 'any') state.length = 0;
+        else if (state.includes('any')) state.splice(state.indexOf('any'), 1);
+        state.push(v);
+      }
+    }
+    input.value = '';
+    draw();
+  };
+  input.addEventListener('keydown', ev => {
+    if (ev.key === 'Enter' || ev.key === ',') { ev.preventDefault(); add(); }
+    else if (ev.key === 'Backspace' && !input.value && state.length) { state.pop(); draw(); }
+  });
+  input.addEventListener('change', add);
+  input.addEventListener('blur', add);
+  draw();
+  box.getValue = () => { add(); return state.length ? [...state] : ['any']; };
+  return box;
+}
+
+/* Generic edit dialog.  fields: [{key,label,type,options,hint,wide,placeholder}] */
+function openForm(title, fields, values, onSave) {
+  const dlg = $('#dialog');
+  const controls = {};
+  const grid = h('div', { class: 'form-grid' });
+  for (const f of fields) {
+    const val = values[f.key];
+    let ctl;
+    if (f.type === 'tokens') ctl = tokenField(val, f.options || [], f.placeholder);
+    else if (f.type === 'select') {
+      ctl = h('select', {}, f.options.map(o => h('option', { value: o.value ?? o, selected: (o.value ?? o) === val }, o.label ?? o)));
+    } else if (f.type === 'check') ctl = h('input', { type: 'checkbox', checked: !!val });
+    else ctl = h('input', { type: f.type || 'text', value: val ?? '', placeholder: f.placeholder || '' });
+    controls[f.key] = ctl;
+    const wrap = f.type === 'check'
+      ? h('label', { class: 'check' + (f.wide ? ' wide' : '') }, ctl, f.label)
+      : h('label', { class: f.wide ? 'wide' : '' }, f.label, ctl, f.hint && h('span', { class: 'hint' }, f.hint));
+    grid.append(wrap);
+  }
+  const error = h('p', { class: 'error-text' });
+  const form = h('form', { method: 'dialog' }, h('h2', {}, title), grid, error,
+    h('div', { class: 'dialog-foot' },
+      h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, 'Cancel'),
+      h('button', { class: 'btn primary', type: 'submit' }, 'Save')));
+  form.addEventListener('submit', ev => {
+    ev.preventDefault();
+    const out = {};
+    for (const f of fields) {
+      const c = controls[f.key];
+      out[f.key] = f.type === 'tokens' ? c.getValue() : f.type === 'check' ? c.checked : c.value.trim();
+    }
+    const problem = onSave(out);
+    if (problem) { error.textContent = problem; return; }
+    dlg.close();
+    saveCand();
+  });
+  dlg.replaceChildren(form);
+  dlg.showModal();
+}
+
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,30}$/;
+function nameProblem(list, name, original) {
+  if (!NAME_RE.test(name) || name === 'any') return 'Name: 1-31 letters, digits, dot, dash or underscore.';
+  if (name !== original && list.some(x => x.name === name)) return 'That name is already used.';
+  return '';
+}
+
+/* Keep rules pointing at an object after it is renamed. */
+function renameRefs(kind, from, to) {
+  if (!from || from === to) return;
+  const swap = arr => arr.map(v => (v === from ? to : v));
+  const c = S.cand;
+  if (kind === 'zone') {
+    for (const r of [...c.security_rules, ...c.nat_rules]) { r.from = swap(r.from); r.to = swap(r.to); }
+    c.system.mgmt.allow_zones = swap(c.system.mgmt.allow_zones);
+  } else if (kind === 'address') {
+    for (const r of [...c.security_rules, ...c.nat_rules]) { r.source = swap(r.source); r.destination = swap(r.destination); }
+    for (const g of c.address_groups) g.members = swap(g.members);
+    c.system.mgmt.allow_sources = swap(c.system.mgmt.allow_sources);
+  } else if (kind === 'service') {
+    for (const r of [...c.security_rules, ...c.nat_rules]) r.service = swap(r.service);
+  }
+}
+
+function upsert(list, original, item) {
+  const i = original == null ? -1 : list.findIndex(x => x.name === original);
+  if (i >= 0) list[i] = { ...list[i], ...item }; else list.push(item);
+}
+function removeItem(list, name) {
+  if (!confirm('Delete "' + name + '"?')) return;
+  list.splice(list.findIndex(x => x.name === name), 1);
+  saveCand();
+}
+function move(list, i, delta) {
+  const j = i + delta;
+  if (j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+  saveCand();
+}
+const rowActions = (...btns) => h('td', { class: 'actions' }, h('div', { class: 'row' }, btns));
+const sbtn = (label, onclick, cls) => h('button', { class: 'btn small ' + (cls || ''), onclick }, label);
+
+const zoneNames = () => S.cand.zones.map(z => z.name);
+const addrNames = () => [...S.cand.addresses, ...S.cand.address_groups].map(a => a.name);
+const svcNames = () => S.cand.services.map(s => s.name);
+
+/* ---------- pages ---------- */
+const pages = {};
+
+pages.dashboard = async main => {
+  const c = S.running;
+  let counters = {};
+  try { counters = (await api('GET', 'counters')).counters; } catch (e) {}
+  const zoneOf = {};
+  for (const z of c.zones) for (const i of z.interfaces) zoneOf[i] = z.name;
+  const top = Object.entries(counters).filter(([k]) => k.startsWith('rule:') || k.startsWith('sys:'))
+    .sort((a, b) => b[1].packets - a[1].packets).slice(0, 8);
+  main.append(
+    pageHead('Dashboard', 'What this firewall is enforcing right now.'),
+    h('div', { class: 'cards' },
+      h('div', { class: 'stat' }, h('b', {}, S.status.dry_run ? 'Dry run' : 'Enforcing'), h('span', {}, 'Mode')),
+      h('div', { class: 'stat' }, h('b', {}, c.zones.length), h('span', {}, 'Zones')),
+      h('div', { class: 'stat' }, h('b', {}, c.security_rules.filter(r => r.enabled).length), h('span', {}, 'Active security rules')),
+      h('div', { class: 'stat' }, h('b', {}, c.nat_rules.filter(r => r.enabled).length), h('span', {}, 'Active NAT rules'))),
+    (S.status.errors.length || S.status.warnings.length) ? h('div', { class: 'card' },
+      h('h2', {}, 'Candidate configuration checks'), issues(S.status.errors, S.status.warnings)) : null,
+    h('div', { class: 'card' }, h('h2', {}, 'Interfaces'),
+      table(['Interface', 'State', 'Addresses', 'Zone'], S.ifaces.map(i => h('tr', {},
+        h('td', { class: 'mono' }, i.name), h('td', {}, i.state || '-'),
+        h('td', { class: 'mono' }, i.addresses.join(', ') || '-'),
+        h('td', {}, zoneOf[i.name] ? h('span', { class: 'chip' }, zoneOf[i.name]) : h('span', { class: 'muted' }, 'none (traffic blocked)')))),
+      'No network interfaces found.')),
+    h('div', { class: 'card' }, h('h2', {}, 'Busiest rules since the last commit'),
+      table(['Rule', 'Packets', 'Bytes'], top.map(([k, v]) => h('tr', {},
+        h('td', {}, k.replace(/^rule:/, '').replace(/^sys:/, 'built-in: ')),
+        h('td', { class: 'num' }, fmt(v.packets)), h('td', { class: 'num' }, fmt(v.bytes)))),
+      S.status.dry_run ? 'Counters are not available in dry-run mode.' : 'No traffic counted yet.')));
+};
+
+pages.zones = main => {
+  const list = S.cand.zones;
+  const edit = z => openForm(z ? 'Edit zone' : 'New zone', [
+    { key: 'name', label: 'Name' },
+    { key: 'description', label: 'Description' },
+    { key: 'interfaces', label: 'Interfaces', type: 'tokens', wide: true, options: S.ifaces.map(i => i.name),
+      hint: 'Each interface belongs to one zone. Interfaces in no zone pass no traffic.' },
+  ], z ? { ...z } : { name: '', description: '', interfaces: [] }, v => {
+    const p = nameProblem(list, v.name, z && z.name);
+    if (p) return p;
+    if (v.interfaces.length === 1 && v.interfaces[0] === 'any') v.interfaces = [];
+    renameRefs('zone', z && z.name, v.name);
+    upsert(list, z && z.name, v);
+  });
+  main.append(
+    pageHead('Zones', 'A zone groups interfaces that share a trust level. Policies are written between zones.',
+      h('button', { class: 'btn primary', onclick: () => edit(null) }, 'Add zone')),
+    h('div', { class: 'card' }, table(['Name', 'Interfaces', 'Description', ''], list.map(z => h('tr', {},
+      h('td', {}, h('b', {}, z.name)), h('td', {}, z.interfaces.length ? chips(z.interfaces) : h('span', { class: 'muted' }, 'none')),
+      h('td', {}, z.description),
+      rowActions(sbtn('Edit', () => edit(z)), sbtn('Delete', () => removeItem(list, z.name), 'danger')))),
+    'No zones yet. Add one for each side of the firewall, for example inside and outside.')));
+};
+
+pages.addresses = main => {
+  const objs = S.cand.addresses, groups = S.cand.address_groups;
+  const all = () => [...objs, ...groups];
+  const editObj = a => openForm(a ? 'Edit address' : 'New address', [
+    { key: 'name', label: 'Name' },
+    { key: 'value', label: 'Value', placeholder: '10.1.0.10, 10.1.0.0/24 or 10.1.0.5-10.1.0.9' },
+    { key: 'description', label: 'Description', wide: true },
+  ], a ? { ...a } : { name: '', value: '', description: '' }, v => {
+    const p = nameProblem(all(), v.name, a && a.name);
+    if (p) return p;
+    if (!v.value) return 'Enter an IP address, network or range.';
+    renameRefs('address', a && a.name, v.name);
+    upsert(objs, a && a.name, v);
+  });
+  const editGroup = g => openForm(g ? 'Edit address group' : 'New address group', [
+    { key: 'name', label: 'Name' },
+    { key: 'description', label: 'Description' },
+    { key: 'members', label: 'Members', type: 'tokens', wide: true, options: addrNames().filter(n => !g || n !== g.name) },
+  ], g ? { ...g } : { name: '', description: '', members: [] }, v => {
+    const p = nameProblem(all(), v.name, g && g.name);
+    if (p) return p;
+    if (v.members.includes('any')) return 'Add at least one member.';
+    renameRefs('address', g && g.name, v.name);
+    upsert(groups, g && g.name, v);
+  });
+  main.append(
+    pageHead('Addresses', 'Named hosts, networks and ranges that rules can refer to.',
+      h('button', { class: 'btn primary', onclick: () => editObj(null) }, 'Add address'),
+      h('button', { class: 'btn', onclick: () => editGroup(null) }, 'Add group')),
+    h('div', { class: 'card' }, h('h2', {}, 'Address objects'), table(['Name', 'Value', 'Description', ''], objs.map(a => h('tr', {},
+      h('td', {}, h('b', {}, a.name)), h('td', { class: 'mono' }, a.value), h('td', {}, a.description),
+      rowActions(sbtn('Edit', () => editObj(a)), sbtn('Delete', () => removeItem(objs, a.name), 'danger')))))),
+    h('div', { class: 'card' }, h('h2', {}, 'Address groups'), table(['Name', 'Members', 'Description', ''], groups.map(g => h('tr', {},
+      h('td', {}, h('b', {}, g.name)), h('td', {}, chips(g.members)), h('td', {}, g.description),
+      rowActions(sbtn('Edit', () => editGroup(g)), sbtn('Delete', () => removeItem(groups, g.name), 'danger')))))));
+};
+
+pages.services = main => {
+  const list = S.cand.services;
+  const edit = s => openForm(s ? 'Edit service' : 'New service', [
+    { key: 'name', label: 'Name' },
+    { key: 'protocol', label: 'Protocol', type: 'select', options: ['tcp', 'udp', 'icmp'] },
+    { key: 'ports', label: 'Destination ports', placeholder: '443 or 80,443 or 8000-8100', hint: 'Leave empty for all ports. Not used for ICMP.' },
+    { key: 'description', label: 'Description' },
+  ], s ? { ...s } : { name: '', protocol: 'tcp', ports: '', description: '' }, v => {
+    const p = nameProblem(list, v.name, s && s.name);
+    if (p) return p;
+    renameRefs('service', s && s.name, v.name);
+    upsert(list, s && s.name, v);
+  });
+  main.append(
+    pageHead('Services', 'Named protocol and port combinations.',
+      h('button', { class: 'btn primary', onclick: () => edit(null) }, 'Add service')),
+    h('div', { class: 'card' }, table(['Name', 'Protocol', 'Ports', 'Description', ''], list.map(s => h('tr', {},
+      h('td', {}, h('b', {}, s.name)), h('td', {}, s.protocol), h('td', { class: 'mono' }, s.protocol === 'icmp' ? '-' : (s.ports || 'all')),
+      h('td', {}, s.description),
+      rowActions(sbtn('Edit', () => edit(s)), sbtn('Delete', () => removeItem(list, s.name), 'danger')))))));
+};
+
+pages.security = async main => {
+  const list = S.cand.security_rules;
+  let counters = {};
+  try { counters = (await api('GET', 'counters')).counters; } catch (e) {}
+  const edit = (r, clone) => openForm(r && !clone ? 'Edit security rule' : 'New security rule', [
+    { key: 'name', label: 'Name' },
+    { key: 'action', label: 'Action', type: 'select', options: [
+      { value: 'allow', label: 'Allow' }, { value: 'deny', label: 'Deny (drop silently)' }, { value: 'reject', label: 'Reject (refuse immediately)' }] },
+    { key: 'from', label: 'From zone', type: 'tokens', options: ['any', ...zoneNames()] },
+    { key: 'to', label: 'To zone', type: 'tokens', options: ['any', ...zoneNames()] },
+    { key: 'source', label: 'Source address', type: 'tokens', options: ['any', ...addrNames()], placeholder: 'object name or 10.0.0.0/24' },
+    { key: 'destination', label: 'Destination address', type: 'tokens', options: ['any', ...addrNames()], placeholder: 'object name or 10.0.0.0/24',
+      hint: 'For traffic using destination NAT, enter the real (translated) server address.' },
+    { key: 'service', label: 'Service', type: 'tokens', wide: true, options: ['any', ...svcNames()], placeholder: 'service name or tcp/8443' },
+    { key: 'description', label: 'Description', wide: true },
+    { key: 'log', label: 'Log connections that match', type: 'check' },
+    { key: 'enabled', label: 'Enabled', type: 'check' },
+  ], r ? { ...r, name: clone ? r.name + '-copy' : r.name }
+       : { name: '', action: 'allow', from: ['any'], to: ['any'], source: ['any'], destination: ['any'], service: ['any'], description: '', log: true, enabled: true },
+  v => {
+    const original = r && !clone ? r.name : null;
+    const p = nameProblem(list, v.name, original);
+    if (p) return p;
+    upsert(list, original, v);
+  });
+  const rows = list.map((r, i) => {
+    const hit = counters['rule:' + r.name];
+    return h('tr', { class: r.enabled ? '' : 'off' },
+      h('td', { class: 'num' }, i + 1),
+      h('td', {}, h('b', {}, r.name), r.description && h('div', { class: 'hint' }, r.description)),
+      h('td', {}, chips(r.from)), h('td', {}, chips(r.to)), h('td', {}, chips(r.source)),
+      h('td', {}, chips(r.destination)), h('td', {}, chips(r.service)),
+      h('td', {}, actionBadge(r.action), r.log ? h('div', { class: 'hint' }, 'logged') : null),
+      h('td', { class: 'num' }, hit ? fmt(hit.packets) : '-'),
+      rowActions(sbtn('↑', () => move(list, i, -1)), sbtn('↓', () => move(list, i, 1)),
+        sbtn(r.enabled ? 'Disable' : 'Enable', () => { r.enabled = !r.enabled; saveCand(); }),
+        sbtn('Edit', () => edit(r)), sbtn('Copy', () => edit(r, true)), sbtn('Delete', () => removeItem(list, r.name), 'danger')));
+  });
+  const sys = (name, from, to, action, key) => h('tr', { class: 'system' },
+    h('td', {}), h('td', {}, name), h('td', {}, from), h('td', {}, to), h('td', {}, 'any'), h('td', {}, 'any'), h('td', {}, 'any'),
+    h('td', {}, actionBadge(action)), h('td', { class: 'num' }, counters[key] ? fmt(counters[key].packets) : '-'), h('td', {}));
+  rows.push(sys('intrazone-default', 'same zone', 'same zone', 'allow', 'sys:intrazone-default'),
+            sys('interzone-default', 'any', 'any other zone', 'deny', 'sys:interzone-default'));
+  main.append(
+    pageHead('Security policy', 'Rules are checked from the top; the first match decides. Replies to allowed connections pass automatically.',
+      h('button', { class: 'btn primary', onclick: () => edit(null) }, 'Add rule')),
+    h('div', { class: 'card' }, table(['#', 'Name', 'From', 'To', 'Source', 'Destination', 'Service', 'Action', 'Hits', ''], rows)));
+};
+
+pages.nat = main => {
+  const list = S.cand.nat_rules;
+  const edit = r => {
+    const flat = r ? { ...r, mode: r.translation.mode, address: r.translation.address, port: r.translation.port || '' }
+      : { name: '', type: 'source', from: ['any'], to: ['any'], source: ['any'], destination: ['any'], service: ['any'],
+          mode: 'interface', address: '', port: '', description: '', enabled: true };
+    openForm(r ? 'Edit NAT rule' : 'New NAT rule', [
+      { key: 'name', label: 'Name' },
+      { key: 'type', label: 'Type', type: 'select', options: [
+        { value: 'source', label: 'Source NAT (hide internal addresses)' }, { value: 'destination', label: 'Destination NAT (publish a server)' }] },
+      { key: 'from', label: 'From zone', type: 'tokens', options: ['any', ...zoneNames()] },
+      { key: 'to', label: 'To zone (source NAT only)', type: 'tokens', options: ['any', ...zoneNames()] },
+      { key: 'source', label: 'Source address', type: 'tokens', options: ['any', ...addrNames()] },
+      { key: 'destination', label: 'Original destination', type: 'tokens', options: ['any', ...addrNames()],
+        hint: 'Destination NAT: the public address clients connect to.' },
+      { key: 'service', label: 'Service', type: 'tokens', wide: true, options: ['any', ...svcNames()], placeholder: 'service name or tcp/8080' },
+      { key: 'mode', label: 'Translation', type: 'select', options: [
+        { value: 'interface', label: 'Egress interface address (source NAT)' }, { value: 'static', label: 'Fixed address' }, { value: 'none', label: 'No translation (exception)' }] },
+      { key: 'address', label: 'Translated address', placeholder: 'e.g. 10.2.0.10' },
+      { key: 'port', label: 'Translated port (destination NAT, optional)', placeholder: 'e.g. 80' },
+      { key: 'description', label: 'Description' },
+      { key: 'enabled', label: 'Enabled', type: 'check' },
+    ], flat, v => {
+      const p = nameProblem(list, v.name, r && r.name);
+      if (p) return p;
+      if (v.type === 'destination' && v.mode === 'interface') v.mode = 'static';
+      const item = { name: v.name, type: v.type, from: v.from, to: v.to, source: v.source, destination: v.destination,
+        service: v.service, description: v.description, enabled: v.enabled,
+        translation: { mode: v.mode, address: v.address, port: v.port ? Number(v.port) : null } };
+      upsert(list, r && r.name, item);
+    });
+  };
+  const describe = r => {
+    const t = r.translation;
+    if (t.mode === 'none') return 'no translation';
+    if (t.mode === 'interface') return 'egress interface address';
+    return t.address + (t.port ? ':' + t.port : '');
+  };
+  main.append(
+    pageHead('NAT policy', 'Address translation. Checked from the top; the first match decides.',
+      h('button', { class: 'btn primary', onclick: () => edit(null) }, 'Add NAT rule')),
+    h('div', { class: 'card' }, table(['#', 'Name', 'Type', 'From', 'To', 'Source', 'Destination', 'Service', 'Translate to', ''],
+      list.map((r, i) => h('tr', { class: r.enabled ? '' : 'off' },
+        h('td', { class: 'num' }, i + 1), h('td', {}, h('b', {}, r.name)),
+        h('td', {}, h('span', { class: 'badge info' }, r.type)),
+        h('td', {}, chips(r.from)), h('td', {}, r.type === 'source' ? chips(r.to) : '-'),
+        h('td', {}, chips(r.source)), h('td', {}, chips(r.destination)), h('td', {}, chips(r.service)),
+        h('td', { class: 'mono' }, describe(r)),
+        rowActions(sbtn('↑', () => move(list, i, -1)), sbtn('↓', () => move(list, i, 1)),
+          sbtn(r.enabled ? 'Disable' : 'Enable', () => { r.enabled = !r.enabled; saveCand(); }),
+          sbtn('Edit', () => edit(r)), sbtn('Delete', () => removeItem(list, r.name), 'danger')))),
+      'No NAT rules. Add a source NAT rule so internal networks can reach the internet.')));
+};
+
+pages.test = main => {
+  const zones = zoneNames();
+  if (zones.length < 1) {
+    main.append(pageHead('Policy test', 'See which rule a connection would hit.'), h('div', { class: 'card empty' }, 'Create zones first.'));
+    return;
+  }
+  const f = {
+    from: h('select', {}, zones.map(z => h('option', {}, z))),
+    to: h('select', {}, zones.map((z, i) => h('option', { selected: i === Math.min(1, zones.length - 1) }, z))),
+    source: h('input', { placeholder: '10.1.0.10' }), destination: h('input', { placeholder: '203.0.113.50' }),
+    protocol: h('select', {}, ['tcp', 'udp', 'icmp'].map(p => h('option', {}, p))),
+    port: h('input', { type: 'number', value: 443, min: 0, max: 65535 }),
+    which: h('select', {}, h('option', { value: 'candidate' }, 'Candidate (your edits)'), h('option', { value: 'running' }, 'Running (live policy)')),
+  };
+  const out = h('div', {});
+  const run = async ev => {
+    ev.preventDefault();
+    try {
+      const r = await api('POST', 'test', Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value])));
+      out.replaceChildren(h('div', { class: 'card' },
+        h('h2', {}, 'Result: ', actionBadge(r.verdict), ' by ', h('b', {}, r.rule)),
+        h('ol', { class: 'steps' }, r.steps.map(s => h('li', {}, s))),
+        r.notes.length ? h('ul', { class: 'issues' }, r.notes.map(n => h('li', { class: 'wrn' }, n))) : null));
+    } catch (e) { out.replaceChildren(h('div', { class: 'card' }, h('p', { class: 'error-text' }, e.message), issues(e.errors))); }
+  };
+  const lab = (t, el) => h('label', {}, t, el);
+  main.append(
+    pageHead('Policy test', 'Describe a connection and see which NAT and security rules it would hit, before you commit.'),
+    h('form', { class: 'card', onsubmit: run },
+      h('div', { class: 'form-grid' }, lab('From zone', f.from), lab('To zone', f.to), lab('Source IP', f.source),
+        lab('Destination IP', f.destination), lab('Protocol', f.protocol), lab('Destination port', f.port), lab('Test against', f.which)),
+      h('p', {}), h('button', { class: 'btn primary', type: 'submit' }, 'Test')),
+    out);
+};
+
+pages.logs = main => {
+  const q = h('input', { placeholder: 'Filter: rule name, address, port, action...' });
+  const body = h('div', {});
+  const draw = async () => {
+    if (!document.body.contains(body)) return;
+    try {
+      const r = await api('GET', 'logs?limit=300&q=' + encodeURIComponent(q.value));
+      body.replaceChildren(
+        r.error ? h('p', { class: 'error-text' }, r.error) : null,
+        table(['Time', 'Action', 'Rule', 'Protocol', 'Source', 'Destination', 'In', 'Out'], r.records.map(x => h('tr', {},
+          h('td', { class: 'mono' }, new Date(x.time * 1000).toLocaleTimeString()),
+          h('td', {}, actionBadge(x.action)), h('td', {}, x.rule), h('td', {}, x.proto),
+          h('td', { class: 'mono' }, x.src + (x.sport != null ? ':' + x.sport : '')),
+          h('td', { class: 'mono' }, x.dst + (x.dport != null ? ':' + x.dport : '')),
+          h('td', { class: 'mono' }, x.in), h('td', { class: 'mono' }, x.out))),
+        'No log entries yet. Rules with logging enabled record each new connection here.'));
+    } catch (e) { /* keep the last view */ }
+    setTimeout(draw, 3000);
+  };
+  q.addEventListener('input', () => { clearTimeout(q.t); q.t = setTimeout(draw, 300); });
+  main.append(pageHead('Traffic log', 'One entry per new connection that matched a logging rule. Refreshes automatically.'),
+    h('div', { class: 'card' }, q, h('p', {}), body));
+  draw();
+};
+
+pages.commit = async main => {
+  const [diff, versions] = await Promise.all([api('GET', 'diff'), api('GET', 'versions')]);
+  const comment = h('input', { placeholder: 'What changed and why (optional)' });
+  const trial = h('select', {},
+    h('option', { value: 60 }, 'Trial for 60 seconds, then ask me to keep it (safest)'),
+    h('option', { value: 300 }, 'Trial for 5 minutes'),
+    h('option', { value: 0 }, 'Commit permanently right away'));
+  const blocked = S.status.errors.length > 0 || S.status.provisional_seconds_left != null;
+  const doCommit = async () => {
+    try {
+      const r = await api('POST', 'commit', { comment: comment.value, confirm_seconds: Number(trial.value) });
+      toast(r.provisional ? 'Policy is live on trial. Confirm to keep it.' : 'Committed');
+      await reload(); route();
+    } catch (e) { fail(e); }
+  };
+  const kinds = { added: 'ok', removed: 'bad', changed: 'info', reordered: 'warn' };
+  main.append(
+    pageHead('Commit & versions', 'Edits stay in the candidate configuration until you commit them to the firewall.',
+      h('button', { class: 'btn', disabled: !S.status.pending, onclick: async () => {
+        if (!confirm('Discard all uncommitted changes?')) return;
+        try { await api('POST', 'revert'); await reload(); route(); } catch (e) { fail(e); } } }, 'Discard changes')),
+    issues(S.status.errors, S.status.warnings) && h('div', { class: 'card' }, h('h2', {}, 'Checks'), issues(S.status.errors, S.status.warnings)),
+    h('div', { class: 'card' }, h('h2', {}, 'Pending changes'),
+      diff.changes.length ? h('div', {}, diff.changes.map(c => h('div', {}, h('span', { class: 'badge ' + kinds[c.kind] }, c.kind), ' ', c.what, c.name ? ' ' : '', h('b', {}, c.name))))
+        : h('p', { class: 'muted' }, 'The candidate matches the running configuration.'),
+      diff.nft ? h('details', {}, h('summary', {}, 'Show the exact kernel rule changes'),
+        h('pre', { class: 'mono' }, diff.nft.split('\n').map(l => h('div', { class: l.startsWith('+') ? 'diff-add' : l.startsWith('-') ? 'diff-del' : '' }, l || ' ')))) : null),
+    h('div', { class: 'card' }, h('h2', {}, 'Commit'),
+      h('div', { class: 'form-grid' }, h('label', {}, 'Comment', comment), h('label', {}, 'How to apply', trial)),
+      h('p', { class: 'hint' }, 'A trial commit protects you from locking yourself out: if this page cannot reach the firewall to confirm, the previous policy returns by itself.'),
+      h('button', { class: 'btn primary', disabled: blocked || !S.status.pending, onclick: doCommit }, 'Commit to firewall')),
+    h('div', { class: 'card' }, h('h2', {}, 'Saved versions'),
+      table(['#', 'When', 'By', 'Comment', ''], versions.versions.map(v => h('tr', {},
+        h('td', { class: 'num' }, v.id), h('td', {}, new Date(v.time * 1000).toLocaleString()), h('td', {}, v.user), h('td', {}, v.comment),
+        rowActions(sbtn('Load into candidate', async () => {
+          try { await api('POST', 'versions/load', { id: v.id }); toast('Loaded. Review and commit to apply.'); await reload(); route(); } catch (e) { fail(e); } })))),
+      'No commits yet.')));
+};
+
+pages.settings = async main => {
+  const sys = S.cand.system, m = sys.mgmt;
+  const editSys = () => openForm('Device settings', [
+    { key: 'hostname', label: 'Host name' },
+    { key: 'log_default_deny', label: 'Log traffic blocked by the default deny rule', type: 'check' },
+    { key: 'allow_zones', label: 'Zones that may reach this management interface', type: 'tokens', wide: true, options: ['any', ...zoneNames()],
+      hint: '"any" also covers interfaces that are in no zone.' },
+    { key: 'allow_sources', label: 'Source addresses that may reach it', type: 'tokens', wide: true, options: ['any', ...addrNames()] },
+    { key: 'ssh', label: 'Also allow SSH (port 22) from there', type: 'check' },
+    { key: 'ping', label: 'Answer ping from there', type: 'check' },
+  ], { hostname: sys.hostname, log_default_deny: sys.log_default_deny, ...m }, v => {
+    sys.hostname = v.hostname || 'zonegate';
+    sys.log_default_deny = v.log_default_deny;
+    Object.assign(m, { allow_zones: v.allow_zones, allow_sources: v.allow_sources, ssh: v.ssh, ping: v.ping });
+  });
+  const oldPw = h('input', { type: 'password', autocomplete: 'current-password' });
+  const newPw = h('input', { type: 'password', autocomplete: 'new-password' });
+  const changePw = async ev => {
+    ev.preventDefault();
+    try { await api('POST', 'password', { old: oldPw.value, new: newPw.value }); toast('Password changed. Sign in again.'); showLogin(); } catch (e) { fail(e); }
+  };
+  const file = h('input', { type: 'file', accept: '.json,application/json' });
+  file.addEventListener('change', async () => {
+    if (!file.files[0]) return;
+    try { S.cand = JSON.parse(await file.files[0].text()); await saveCand(); toast('Imported into the candidate. Review and commit.'); }
+    catch (e) { toast('That file is not a valid configuration.', true); }
+  });
+  const exportCfg = () => {
+    const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(S.running, null, 2)], { type: 'application/json' })), download: sys.hostname + '-config.json' });
+    a.click();
+  };
+  let ruleset = '';
+  try { ruleset = (await api('GET', 'ruleset')).text; } catch (e) {}
+  main.append(
+    pageHead('Settings', 'Device identity, management access and backups.'),
+    h('div', { class: 'card' }, h('h2', {}, 'Device and management access'),
+      h('p', {}, 'Host name: ', h('b', {}, sys.hostname)),
+      h('p', {}, 'Management allowed from zones: ', chips(m.allow_zones), ' sources: ', chips(m.allow_sources)),
+      h('p', { class: 'muted' }, (m.ssh ? 'SSH allowed. ' : 'SSH blocked. ') + (m.ping ? 'Ping answered.' : 'Ping ignored.')),
+      h('button', { class: 'btn', onclick: editSys }, 'Edit')),
+    h('form', { class: 'card', onsubmit: changePw }, h('h2', {}, 'Change password (' + S.user + ')'),
+      h('div', { class: 'form-grid' }, h('label', {}, 'Current password', oldPw), h('label', {}, 'New password (10+ characters)', newPw)),
+      h('p', {}), h('button', { class: 'btn', type: 'submit' }, 'Change password')),
+    h('div', { class: 'card' }, h('h2', {}, 'Backup and restore'),
+      h('div', { class: 'row' }, h('button', { class: 'btn', onclick: exportCfg }, 'Download running configuration'),
+        h('label', {}, 'Import a configuration into the candidate', file))),
+    h('div', { class: 'card' }, h('h2', {}, 'Live kernel ruleset'),
+      h('p', { class: 'muted' }, 'The nftables rules generated from the running configuration.'),
+      h('pre', { class: 'mono' }, ruleset || 'Not available.')));
+};
+
+async function route() {
+  const name = (location.hash || '#dashboard').slice(1);
+  const page = pages[name] || pages.dashboard;
+  for (const a of document.querySelectorAll('.nav a')) a.classList.toggle('active', a.getAttribute('href') === '#' + name);
+  $('#nav').classList.remove('open');
+  const main = h('main', { id: 'main', class: 'main' });
+  try { await page(main); } catch (e) { main.append(h('div', { class: 'card' }, h('p', { class: 'error-text' }, e.message))); }
+  $('#main').replaceWith(main);
+}
+
+boot();
