@@ -303,7 +303,7 @@ class LiveFirewallTest(unittest.TestCase):
              "--listen", "0.0.0.0:%d" % PORT, "--insecure-http"]
             + ([] if cls.kernel_queue else ["--inspect-hook", "external"]),
             cwd=ROOT, stdout=cls.log, stderr=subprocess.STDOUT))
-        deadline = time.time() + 15
+        deadline = time.time() + 15 * float(os.environ.get("ZG_TEST_SLOW", "1"))
         while time.time() < deadline:
             with open(os.path.join(cls.dir, "daemon.log")) as fh:
                 text = fh.read()
@@ -312,6 +312,7 @@ class LiveFirewallTest(unittest.TestCase):
                 break
             time.sleep(0.2)
         else:
+            cls.tearDownClass()  # leave nothing running behind a failed start
             raise RuntimeError("firewall did not start:\n" + text)
         time.sleep(0.5)
 
@@ -673,7 +674,7 @@ class LiveFirewallTest(unittest.TestCase):
         threats = lambda: self.api("in", "10.1.0.1", [["GET", "/api/threats?limit=200", None]])[0][1]
 
         def wait(what, check, seconds=60):
-            deadline = time.time() + seconds
+            deadline = time.time() + seconds * float(os.environ.get("ZG_TEST_SLOW", "1"))
             while time.time() < deadline:
                 if check():
                     return
@@ -766,10 +767,11 @@ class LiveFirewallTest(unittest.TestCase):
             and r["action"] == "blocked" for r in threats()["records"]), 15)
 
         # ---- the engine stops: traffic keeps flowing, and it is started again ---
-        os.kill(status()["pid"], 9)
+        killed = status()["pid"]
+        os.kill(killed, 9)
         self.assertEqual(web(), "200", "traffic is not held up while inspection is down")
-        wait("the stopped engine to be noticed", lambda: status()["state"] != "running", 15)
-        wait("the engine to be restarted", lambda: status()["state"] == "running", 60)
+        # (Asking for "not running" first would miss a restart quicker than the question.)
+        wait("the engine to be restarted", lambda: status()["state"] == "running" and status()["pid"] not in (None, killed), 75)
         self.assertIn("stopped", status()["error"])
 
         # ---- own signatures are checked before they are accepted ----------------

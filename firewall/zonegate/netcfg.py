@@ -255,6 +255,32 @@ def _route_key(r):
     return (r["destination"], r["metric"])
 
 
+def carry_over(want, links, routes, known, now):
+    """Stand-in leases for ports on DHCP that are about to be taken over.
+
+    The operating system removes the address it obtained the moment it lets
+    go of a port.  With the address and router remembered here the
+    connection is back at once; the provider's own answer then replaces the
+    stand-in, and without an answer it runs out after 45 seconds."""
+    out = {}
+    for e in want:
+        name = e["name"]
+        if e["type"] == "pppoe" or e["mode"] != "dhcp" or name in known:
+            continue
+        have = (links.get(name) or {}).get("addresses") or []
+        if len(have) != 1:
+            continue
+        try:
+            addr = ipaddress.IPv4Interface(have[0])
+        except ValueError:
+            continue
+        router = next((r["gateway"] for r in routes if r["destination"] == "0.0.0.0/0"
+                       and r["interface"] == name and r["gateway"]), "")
+        out[name] = {"ip": str(addr.ip), "prefix": addr.network.prefixlen, "router": router, "dns": [],
+                     "expires": int(now) + 45, "since": int(now), "provisional": True}
+    return out
+
+
 def claim_files(names):
     """Files that tell the operating system to leave these interfaces alone.
 
@@ -441,11 +467,18 @@ class Network:
             for name in [n for n in self.errors if n not in names]:
                 del self.errors[name]
 
+            carried = carry_over(want, {l["name"]: l for l in live_links()}, live_routes(),
+                                 set(self.leases) | self.claimed, time.time())
             if self._claim(names):
-                # The operating system needs a moment to let go, and may take
-                # its addresses with it; keep correcting for a while.
-                time.sleep(1.5)
+                # The operating system lets go at once and takes its addresses
+                # with it.  Put them back straight away, look again a few
+                # times in the first seconds, and keep correcting for a while.
+                for name, lease in carried.items():
+                    self.leases.setdefault(name, lease)
                 self.heal_until = time.time() + 25
+                for _ in range(8):
+                    self._converge()
+                    time.sleep(0.25)
             self._converge()
             self._dns_done = None
             self._sync_dns()

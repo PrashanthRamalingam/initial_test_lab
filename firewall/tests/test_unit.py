@@ -480,6 +480,20 @@ class NetworkTests(unittest.TestCase):
         errors, warnings = model.validate(cfg)
         return cfg, " | ".join(e["message"] for e in errors), " | ".join(w["message"] for w in warnings)
 
+    def test_address_is_carried_over_when_a_port_is_taken_from_the_system(self):
+        from zonegate import netcfg
+        cfg, errors, _ = self.net([{"name": "out0", "mode": "dhcp"}, {"name": "in0", "addresses": ["10.9.0.1/24"]},
+                                   {"name": "out1", "mode": "dhcp", "metric": 10}, {"name": "out2", "mode": "dhcp", "metric": 20}])
+        self.assertEqual(errors, "")
+        links = {"out0": {"addresses": ["192.0.2.50/24"]}, "in0": {"addresses": ["10.9.0.1/24"]},
+                 "out1": {"addresses": ["198.51.100.7/24"]}, "out2": {"addresses": []}}
+        routes = [{"destination": "0.0.0.0/0", "gateway": "192.0.2.1", "interface": "out0"},
+                  {"destination": "10.0.0.0/8", "gateway": "192.0.2.9", "interface": "out0"}]
+        got = netcfg.carry_over(netcfg.entries(cfg), links, routes, {"out1"}, 1000)
+        self.assertEqual(got, {"out0": {"ip": "192.0.2.50", "prefix": 24, "router": "192.0.2.1", "dns": [],
+                                        "expires": 1045, "since": 1000, "provisional": True}},
+                         "only a DHCP port that is new to us and has one address; it runs out by itself")
+
     def test_settings_are_tidied(self):
         cfg, errors, _ = self.net([
             {"name": "out0", "mode": "dhcp", "addresses": ["1.2.3.4/24"], "gateway": "1.2.3.1"},

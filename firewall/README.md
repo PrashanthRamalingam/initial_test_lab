@@ -153,6 +153,11 @@ itself. From then on the firewall sets that port's addresses and the
 operating system's own network service (NetworkManager or systemd-networkd)
 is told to leave it alone. **Hand back** reverses this.
 
+At the moment of taking a port over, the operating system removes the
+address it had set and the firewall puts it straight back: expect an
+interruption of about a second on that port, and connections running
+through an internet port to be cut once. Do it at a quiet moment.
+
 - **Fixed address**: one or more addresses; on the internet-facing port also
   the provider's gateway.
 - **Automatic (DHCP)**: the provider or an upstream router hands out the
@@ -289,8 +294,10 @@ packets to a program from nftables. There the test hands them over with an
 iptables rule instead, so the firewall's own hand-off rule is checked for
 syntax only on such machines. Stock Ubuntu and Debian kernels have the
 needed module (`nft_queue`), and the firewall refuses to apply with a clear
-message when it is missing; prove the real hand-off on your own machine
-with the self-test address above.
+message when it is missing. The intrusion prevention test was also run, and
+passes, with the firewall's own hand-off rule on a stock Ubuntu 24.04 kernel
+(6.8) booted in an emulator; prove it on your own machine with the self-test
+address above.
 
 The VLAN and PPPoE parts of the network test are skipped where the kernel
 lacks those features. PPPoE also needs the `ppp` and `pppoe` packages and
@@ -300,12 +307,22 @@ on a stock Ubuntu 24.04 kernel (6.8) booted in an emulator. Set
 `ZG_TEST_SLOW=6` on a slow machine: every wait in the tests is multiplied by
 it.
 
+The hand-over of ports from the operating system cannot be part of the
+automated tests, because it needs a booted machine. It was checked by hand
+on an emulated Ubuntu 24.04 started with systemd, once with systemd-networkd
+(Ubuntu Server) and once with NetworkManager (Ubuntu Desktop) running both
+ports, using the installer and the web interface's API: the operating
+system reported both ports as no longer its own and lost nothing when its
+network service restarted; address and route were missing for about a
+second at the take-over; an unconfirmed trial change was taken back; after
+a cold start the firewall configured the ports alone; handing back and
+uninstalling returned everything to the operating system.
+
 What the tests do not cover: real network cards and switches, performance
-under load, the hand-over of a port from NetworkManager or systemd-networkd
-(the files that tell them to keep off are checked, their reaction is not),
-the systemd service on a booted machine, the operating system's
-own update timers, and downloading from the internet (apart from one real
-list download checked by hand). Test those on your own hardware.
+under load, a real provider's DHCP or PPPoE service, other distributions'
+network services (ifupdown, netplan on other releases), the operating
+system's own update timers, and downloading from the internet (apart from
+one real list download checked by hand). Test those on your own hardware.
 
 ## Layout
 

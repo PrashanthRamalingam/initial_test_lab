@@ -92,13 +92,36 @@ if has_systemd; then
     cp "$APP/install/zonegate.service" "$UNIT"
     systemctl daemon-reload
     systemctl enable zonegate >/dev/null 2>&1
+    first=no
+    [ -f "$DATA/users.json" ] || first=yes
     systemctl restart zonegate
-    sleep 3
+    # The very first start creates the administrator and prints a password.
+    # A small machine needs some seconds for that, so wait for the line.
+    line=""
+    tries=0
+    while [ "$tries" -lt 40 ]; do
+        sleep 1
+        tries=$((tries + 1))
+        if [ "$first" = yes ]; then
+            line=$(journalctl -u zonegate -n 40 --no-pager -o cat 2>/dev/null | grep -F "password:" | tail -1 || true)
+            [ -z "$line" ] || break
+        elif [ "$tries" -ge 3 ]; then
+            break
+        fi
+    done
     echo
-    echo "ZoneGate is running and will start at boot."
-    echo "Open https://<this machine's address>:8443/ in a browser."
-    journalctl -u zonegate -n 20 --no-pager 2>/dev/null | grep -F "password:" | tail -1 || true
-    echo "(First start only: the admin password is printed above and in 'journalctl -u zonegate'.)"
+    if systemctl is-active --quiet zonegate; then
+        echo "ZoneGate is running and will start at boot."
+        echo "Open https://<this machine's address>:8443/ in a browser."
+    else
+        echo "WARNING: the service did not start. Look at: journalctl -u zonegate -n 50"
+    fi
+    if [ -n "$line" ]; then
+        echo "$line"
+        echo "(This password is shown once. It is also in: journalctl -u zonegate)"
+    elif [ "$first" = yes ]; then
+        echo "The first admin password is printed when the service has started: journalctl -u zonegate | grep password"
+    fi
 else
     echo
     echo "Installed. This system has no systemd, so start it yourself:"
