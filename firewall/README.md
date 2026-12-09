@@ -12,6 +12,10 @@ interface.
 
 ![Access rules page](docs/access-rules.png)
 
+The web interface comes in six colour themes with a light and a dark
+version of each (**Settings > Appearance**). The choice belongs to the
+browser, not to the firewall: every administrator can have their own.
+
 ## What version 0.5 does
 
 | Area | What you get |

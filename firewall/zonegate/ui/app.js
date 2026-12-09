@@ -6,6 +6,27 @@
 const S = { csrf: '', user: '', status: {}, cand: null, running: null, counters: {}, ifaces: [], timer: null };
 const $ = (sel, el = document) => el.querySelector(sel);
 
+/* Colours: a choice of this browser, kept in it, not part of the firewall's configuration. */
+const THEMES = [['indigo', 'Indigo'], ['ocean', 'Ocean'], ['emerald', 'Emerald'], ['sunset', 'Sunset'], ['violet', 'Violet'], ['plain', 'Plain']];
+const MODES = [['auto', 'Same as this device'], ['light', 'Light'], ['dark', 'Dark']];
+const look = {
+  get(key, allowed) {
+    let v = '';
+    try { v = localStorage.getItem('zg-' + key) || ''; } catch (e) { /* storage switched off: use the defaults */ }
+    return allowed.some(a => a[0] === v) ? v : allowed[0][0];
+  },
+  set(key, value) {
+    try { localStorage.setItem('zg-' + key, value); } catch (e) { /* lasts until the page is closed */ }
+    look.apply(key === 'theme' ? value : null, key === 'mode' ? value : null);
+  },
+  apply(theme, mode) {
+    const root = document.documentElement;
+    root.dataset.theme = theme || root.dataset.theme || look.get('theme', THEMES);
+    root.dataset.mode = mode || root.dataset.mode || look.get('mode', MODES);
+  },
+};
+look.apply();
+
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -1599,8 +1620,22 @@ pages.settings = async main => {
           a.name === S.user ? null : sbtn('Delete', () => { if (confirm('Delete the account "' + a.name + '"?')) send('admins/delete', { name: a.name }, 'Account deleted'); }, 'danger'))))),
       h('p', {}), h('button', { class: 'btn', onclick: () => accountForm(null) }, 'Add account'));
   }
+  // Colours of this web interface, remembered by this browser.
+  const swatches = h('div', { class: 'swatches' });
+  const drawSwatches = () => fill(swatches, THEMES.map(([id, name]) => h('button', {
+    class: 'swatch' + (document.documentElement.dataset.theme === id ? ' on' : ''), type: 'button', 'data-theme': id,
+    'aria-pressed': document.documentElement.dataset.theme === id ? 'true' : 'false',
+    onclick: () => { look.set('theme', id); drawSwatches(); } }, name)));
+  drawSwatches();
+  const modeSel = h('select', { onchange: () => look.set('mode', modeSel.value) },
+    MODES.map(([id, name]) => h('option', { value: id, selected: document.documentElement.dataset.mode === id }, name)));
+  const appearance = h('div', { class: 'card' }, h('h2', {}, 'Appearance'),
+    h('p', { class: 'muted' }, 'Colours of this web interface. The choice is remembered by this browser only and changes nothing on the firewall.'),
+    swatches, h('p', {}),
+    h('div', { class: 'form-grid' }, h('label', {}, 'Light or dark', modeSel)));
+
   main.append(
-    pageHead('Settings', 'Firewall name, management access and backups.'),
+    pageHead('Settings', 'Firewall name, management access, colours and backups.'),
     h('div', { class: 'card' }, h('h2', {}, 'Name and management access'),
       h('p', {}, 'Host name: ', h('b', {}, sys.hostname)),
       h('p', {}, 'Management allowed from zones: ', chips(m.allow_zones), ' sources: ', chips(m.allow_sources)),
@@ -1609,7 +1644,7 @@ pages.settings = async main => {
     h('form', { class: 'card', onsubmit: changePw }, h('h2', {}, 'Change password (' + S.user + ')'),
       h('div', { class: 'form-grid' }, h('label', {}, 'Current password', oldPw), h('label', {}, 'New password (10+ characters)', newPw)),
       h('p', {}), h('button', { class: 'btn', type: 'submit' }, 'Change password')),
-    twoFactor, adminsCard,
+    twoFactor, adminsCard, appearance,
     h('div', { class: 'card' }, h('h2', {}, 'Attack protection'),
       kv([['Forged source addresses', prot.anti_spoof ? 'dropped' : 'not checked'],
         ['Connection floods', prot.flood.enabled && prot.flood.zones.length
@@ -1634,6 +1669,9 @@ async function route() {
   main.append = (...kids) => fill.call(null, main, ...main.childNodes, ...kids);
   try { await page(main); } catch (e) { main.append(h('div', { class: 'card' }, h('p', { class: 'error-text' }, e.message))); }
   $('#main').replaceWith(main);
+  // A different page starts at its top; the same page redrawn after a change stays where it was.
+  if (route.shown !== name) window.scrollTo(0, 0);
+  route.shown = name;
 }
 
 boot();
