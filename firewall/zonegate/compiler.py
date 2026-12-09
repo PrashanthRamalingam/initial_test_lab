@@ -168,9 +168,14 @@ def compile_ruleset(cfg, mgmt_port=8443, store=None, carry=None, portal_port=844
     people = principals(cfg)
 
     # ---- traffic passing through the firewall ----------------------------
+    # A connection through a link with a smaller packet size (PPPoE, or a
+    # port set below 1500) must agree on smaller segments, or large packets
+    # vanish wherever "packet too big" messages are filtered on the way.
+    small = any(e["enabled"] and (e["type"] == "pppoe" or 0 < e["mtu"] < 1500) for e in cfg["network"]["interfaces"])
     fwd = [
         "type filter hook forward priority filter; policy drop;",
-    ] + block_rules + [
+    ] + (['tcp flags syn / syn,rst tcp option maxseg size set rt mtu comment "sys:fit-packet-size"'] if small else []) \
+      + block_rules + [
         "ct state established,related accept",
         "ct state invalid drop",
         'meta nfproto ipv6 counter drop comment "sys:ipv6-blocked"',

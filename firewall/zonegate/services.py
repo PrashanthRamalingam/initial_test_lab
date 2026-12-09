@@ -16,6 +16,7 @@ import time
 from . import feeds as feedlib
 from . import model
 from .ips import IpsError, IpsManager, NoIps, RuleStore
+from .netcfg import Network, NetworkError, NoNetwork
 from .model import Resolver
 from .tail import follow
 from .vpn import WireGuard, WireGuardError
@@ -122,7 +123,7 @@ def render_dnsmasq(cfg, store, base_dir, block_file):
 
 
 class ServiceManager:
-    def __init__(self, data_dir, store, signatures=None):
+    def __init__(self, data_dir, store, signatures=None, resolv="/etc/resolv.conf"):
         self.dir = os.path.join(data_dir, "services")
         os.makedirs(self.dir, mode=0o755, exist_ok=True)
         self.store = store
@@ -134,6 +135,7 @@ class ServiceManager:
         self.dns_log = os.path.join(self.dir, "dns.log")
         self.labels = {}
         self.ips = IpsManager(data_dir, signatures or RuleStore(data_dir))
+        self.net = Network(data_dir, resolv=resolv)
         self._kill_stale()
 
     def watch_blocked(self, report, pause=1.0):
@@ -180,6 +182,10 @@ class ServiceManager:
     def check(self, cfg):
         """Raise ServiceError if a service would refuse the new configuration."""
         try:
+            self.net.check(cfg)
+        except NetworkError as exc:
+            raise ServiceError(str(exc))
+        try:
             self.wg.check(cfg)
         except WireGuardError as exc:
             raise ServiceError(str(exc))
@@ -201,7 +207,11 @@ class ServiceManager:
             raise ServiceError("dnsmasq rejected the configuration: %s" % proc.stderr.strip())
 
     def apply(self, cfg):
-        # The VPN interface comes first so DNS and DHCP can bind to it.
+        # Interfaces come first, then the VPN, so DNS and DHCP can bind to them.
+        try:
+            self.net.apply(cfg)
+        except NetworkError as exc:
+            raise ServiceError(str(exc))
         try:
             self.wg.apply(cfg)
         except WireGuardError as exc:
@@ -267,6 +277,7 @@ class NoServices:
     def __init__(self, data_dir=None, signatures=None):
         self.wg = WireGuard(data_dir, live=False) if data_dir else None
         self.ips = NoIps(signatures)
+        self.net = NoNetwork()
 
     def check(self, cfg):
         pass

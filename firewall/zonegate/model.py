@@ -112,6 +112,9 @@ def default_config():
             "client_routes": ["0.0.0.0/0"],
             "peers": [],
         },
+        # Interfaces listed here are configured by the firewall manager;
+        # all others are left to the operating system.
+        "network": {"interfaces": [], "routes": []},
     }
 
 
@@ -396,6 +399,46 @@ def normalize(cfg):
             }
             for p in (vpn.get("peers") if isinstance(vpn.get("peers"), list) else [])
             if isinstance(p, dict)
+        ],
+    }
+
+    net = cfg.get("network") if isinstance(cfg.get("network"), dict) else {}
+    ifaces = []
+    for e in (net.get("interfaces") if isinstance(net.get("interfaces"), list) else []):
+        if not isinstance(e, dict):
+            continue
+        kind = str(e.get("type", "ethernet")).strip() or "ethernet"
+        mode = "none" if kind == "pppoe" else (str(e.get("mode", "static")).strip() or "static")
+        ifaces.append({
+            "name": str(e.get("name", "")).strip(),
+            "type": kind,
+            "enabled": bool(e.get("enabled", True)),
+            "parent": "" if kind == "ethernet" else str(e.get("parent", "") or "").strip(),
+            "vlan": _int(e.get("vlan"), 0) if kind == "vlan" else 0,
+            "mode": mode,
+            # Settings that do not apply to the chosen mode are dropped, so a
+            # leftover gateway can never come back to life unnoticed.
+            "addresses": _as_list(e.get("addresses")) if mode == "static" else [],
+            "gateway": str(e.get("gateway", "") or "").strip() if mode == "static" else "",
+            "default_route": bool(e.get("default_route", True)) if (mode == "dhcp" or kind == "pppoe") else False,
+            "metric": _int(e.get("metric"), 0),
+            "mtu": _int(e.get("mtu"), 0),
+            "username": str(e.get("username", "") or "").strip() if kind == "pppoe" else "",
+            "description": str(e.get("description", "") or "").strip()[:120],
+        })
+    out["network"] = {
+        "interfaces": ifaces,
+        "routes": [
+            {
+                "destination": str(r.get("destination", "")).strip(),
+                "gateway": str(r.get("gateway", "") or "").strip(),
+                "interface": str(r.get("interface", "") or "").strip(),
+                "metric": _int(r.get("metric"), 0),
+                "enabled": bool(r.get("enabled", True)),
+                "description": str(r.get("description", "") or "").strip()[:120],
+            }
+            for r in (net.get("routes") if isinstance(net.get("routes"), list) else [])
+            if isinstance(r, dict)
         ],
     }
     return out
@@ -926,6 +969,8 @@ def _validate_services(cfg, res, owner, err, warn):
         if line.strip() and not line.lstrip().startswith("#") and not IPS_RULE_RE.match(line.strip()):
             err(where, "own signature on line %d must start with alert, drop, reject or pass and contain sid:<number>;"
                 % number)
+    _validate_network(cfg, owner, err, warn)
+
     if ips["enabled"] and ips["on_failure"] == "block":
         warn(where, "all traffic through the firewall stops whenever the inspection engine is not running, "
                     "including the minute it takes to start")
@@ -978,6 +1023,141 @@ def _validate_services(cfg, res, owner, err, warn):
             warn("VPN", "interface %s is in no zone, so VPN users cannot reach anything" % vpn["interface"])
         if not vpn["endpoint"]:
             warn("VPN", "no public address is set; client profiles will need it filled in by hand")
+
+
+NET_TYPES = ("ethernet", "vlan", "pppoe")
+NET_MODES = ("static", "dhcp", "none")
+
+
+def _validate_network(cfg, owner, err, warn):
+    """Checks for the interfaces and routes the firewall manager configures."""
+    net = cfg["network"]
+    by_name = {}
+    nets = []      # (network, interface name) of every fixed address
+    defaults = {}  # metric -> interface holding a default route
+    vlans = set()
+    for e in net["interfaces"]:
+        name = e["name"]
+        where = "interface '%s'" % name
+        if not IFACE_RE.match(name) or name == "lo":
+            err(where, "name must be 1-15 letters, digits, '.', '_' or '-'")
+            continue
+        if name in by_name:
+            err(where, "listed twice")
+            continue
+        if cfg["vpn"]["enabled"] and name == cfg["vpn"]["interface"]:
+            err(where, "this name is used by the VPN")
+        by_name[name] = e
+        if e["type"] not in NET_TYPES:
+            err(where, "type must be ethernet, vlan or pppoe")
+            continue
+        if e["mode"] not in NET_MODES:
+            err(where, "addressing must be static, dhcp or none")
+            continue
+        if not 0 <= e["metric"] <= 9999:
+            err(where, "priority (metric) must be between 0 and 9999")
+        if e["mtu"] and not 576 <= e["mtu"] <= (1500 if e["type"] == "pppoe" else 9000):
+            err(where, "packet size (MTU) must be between 576 and %d, or 0 to leave it alone"
+                % (1500 if e["type"] == "pppoe" else 9000))
+        if e["type"] == "pppoe":
+            if not e["username"] or len(e["username"]) > 128 or any(ord(c) < 32 for c in e["username"]):
+                err(where, "a PPPoE connection needs the user name from your provider")
+        if e["mode"] == "static":
+            if not e["addresses"]:
+                err(where, "a fixed address is needed, for example 192.168.1.1/24")
+            mine = []
+            for text in e["addresses"]:
+                try:
+                    addr = ipaddress.IPv4Interface(text)
+                    if "/" not in text:
+                        raise ValueError
+                except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError):
+                    err(where, "an address must look like 192.168.1.1/24: %s" % text)
+                    continue
+                ip, network = addr.ip, addr.network
+                if ip.is_multicast or ip.is_loopback or ip.is_unspecified or network.prefixlen == 0:
+                    err(where, "%s cannot be used as an interface address" % text)
+                    continue
+                if network.prefixlen < 31 and ip in (network.network_address, network.broadcast_address):
+                    err(where, "%s is the network or broadcast address of its network, not a usable address" % text)
+                    continue
+                for other, other_name in nets:
+                    if other.overlaps(network) and other_name != name:
+                        err(where, "%s overlaps the network on interface '%s'" % (text, other_name))
+                mine.append((network, ip))
+                nets.append((network, name))
+            if e["gateway"]:
+                try:
+                    gw = ipaddress.IPv4Address(e["gateway"])
+                except ipaddress.AddressValueError:
+                    err(where, "the gateway must be an address like 192.168.1.254")
+                else:
+                    if not any(gw in n for n, _ip in mine):
+                        err(where, "the gateway %s is not inside this interface's network" % gw)
+                    elif any(gw == ip for _n, ip in mine):
+                        err(where, "the gateway cannot be the interface's own address")
+        has_default = e["enabled"] and ((e["mode"] == "static" and e["gateway"]) or e["default_route"])
+        if has_default:
+            if e["metric"] in defaults:
+                err(where, "has the same priority as the internet connection on '%s'; give one of them a "
+                           "higher metric (the lower number is used first)" % defaults[e["metric"]])
+            defaults[e["metric"]] = name
+    for e in net["interfaces"]:
+        name, where = e["name"], "interface '%s'" % e["name"]
+        if by_name.get(name) is not e or e["type"] == "ethernet" or e["type"] not in NET_TYPES:
+            continue
+        parent = by_name.get(e["parent"])
+        allowed = ("ethernet",) if e["type"] == "vlan" else ("ethernet", "vlan")
+        if not parent or parent["type"] not in allowed:
+            err(where, "its port must be one of the interfaces configured on this page")
+        elif e["enabled"] and not parent["enabled"]:
+            err(where, "its port '%s' is switched off" % e["parent"])
+        if e["type"] == "vlan":
+            if not 1 <= e["vlan"] <= 4094:
+                err(where, "the VLAN number must be between 1 and 4094")
+            elif (e["parent"], e["vlan"]) in vlans:
+                err(where, "VLAN %d is already defined on port '%s'" % (e["vlan"], e["parent"]))
+            vlans.add((e["parent"], e["vlan"]))
+        if e["enabled"] and name not in owner:
+            warn(where, "is not in a zone, so no traffic can pass through it")
+        if e["type"] == "pppoe" and e["parent"] in owner and name not in owner:
+            warn(where, "internet traffic uses '%s', not the port '%s'; put '%s' in the zone instead"
+                 % (name, e["parent"], name))
+
+    seen = set()
+    for r in net["routes"]:
+        where = "route to %s" % (r["destination"] or "?")
+        try:
+            dest = ipaddress.IPv4Network(r["destination"], strict=False)
+            if "/" not in r["destination"]:
+                raise ValueError
+        except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError):
+            err(where, "the destination must be a network like 10.20.0.0/16")
+            continue
+        if dest.prefixlen == 0:
+            err(where, "the default route is set with the gateway of the internet-facing interface, not here")
+            continue
+        if not 0 <= r["metric"] <= 9999:
+            err(where, "metric must be between 0 and 9999")
+        if (dest, r["metric"]) in seen:
+            err(where, "listed twice")
+        seen.add((dest, r["metric"]))
+        if r["interface"] and not IFACE_RE.match(r["interface"]):
+            err(where, "invalid interface name: %s" % r["interface"])
+        if not r["gateway"]:
+            if not r["interface"]:
+                err(where, "a route needs a gateway address")
+            continue
+        try:
+            gw = ipaddress.IPv4Address(r["gateway"])
+        except ipaddress.AddressValueError:
+            err(where, "the gateway must be an address like 192.168.1.254")
+            continue
+        if gw in dest:
+            err(where, "the gateway cannot be inside the network it leads to")
+        elif r["enabled"] and nets and not any(gw in n for n, _name in nets):
+            warn(where, "the gateway %s is not on a network with a fixed address configured here; the route only "
+                        "works while some interface can reach it" % gw)
 
 
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")

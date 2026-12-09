@@ -323,6 +323,8 @@ const rowActions = (...btns) => h('td', { class: 'actions' }, h('div', { class: 
 const sbtn = (label, onclick, cls) => h('button', { class: 'btn small ' + (cls || ''), onclick }, label);
 
 const zoneNames = () => S.cand.zones.map(z => z.name);
+// Interfaces on the machine plus those the draft is about to create.
+const ifaceNames = () => [...new Set([...S.ifaces.map(i => i.name), ...S.cand.network.interfaces.map(e => e.name)])];
 const addrNames = () => [...S.cand.addresses, ...S.cand.address_groups].map(a => a.name);
 const svcNames = () => S.cand.services.map(s => s.name);
 const appNames = () => S.cand.applications.map(a => a.name);
@@ -438,7 +440,7 @@ pages.zones = main => {
   const edit = z => openForm(z ? 'Edit zone' : 'New zone', [
     { key: 'name', label: 'Name' },
     { key: 'description', label: 'Description' },
-    { key: 'interfaces', label: 'Interfaces', type: 'tokens', wide: true, options: S.ifaces.map(i => i.name),
+    { key: 'interfaces', label: 'Interfaces', type: 'tokens', wide: true, options: ifaceNames(),
       hint: 'Each interface belongs to one zone. Interfaces in no zone pass no traffic.' },
   ], z ? { ...z } : { name: '', description: '', interfaces: [] }, v => {
     const p = nameProblem(list, v.name, z && z.name);
@@ -455,6 +457,205 @@ pages.zones = main => {
       h('td', {}, z.description),
       rowActions(sbtn('Edit', () => edit(z)), sbtn('Delete', () => removeItem(list, z.name), 'danger')))),
     'No zones yet. Add one for each side of the firewall, for example inside and outside.')));
+};
+
+/* ---------- network: interfaces and routes ---------- */
+const NET_MODES = [
+  { value: 'static', label: 'Fixed address' },
+  { value: 'dhcp', label: 'Automatic (DHCP), from your provider or another router' },
+  { value: 'none', label: 'No address (only carries VLANs or a PPPoE connection)' },
+];
+const NET_KINDS = { ethernet: 'Port', vlan: 'VLAN', pppoe: 'PPPoE' };
+const emptyNet = { interfaces: [], routes: [], route_errors: {}, dns: [], os_manager: '', tools: {} };
+
+pages.interfaces = async main => {
+  const net = S.cand.network;
+  let st = emptyNet;
+  try { st = await api('GET', 'network?which=candidate'); } catch (e) { /* the table shows the draft only */ }
+  const cfgOf = name => net.interfaces.find(e => e.name === name);
+  const zoneOf = name => (S.cand.zones.find(z => z.interfaces.includes(name)) || {}).name || '';
+  const setZone = (name, zone) => {
+    S.cand.zones.forEach(z => { z.interfaces = z.interfaces.filter(i => i !== name); });
+    const target = S.cand.zones.find(z => z.name === zone);
+    if (target) target.interfaces.push(name);
+  };
+  const zoneField = { key: 'zone', label: 'Zone', type: 'select', options: [{ value: '', label: '(none yet)' }, ...zoneNames()],
+    hint: 'Rules are written between zones. An interface in no zone passes no traffic.' };
+  const live = name => st.interfaces.find(i => i.name === name) || {};
+  const applied = name => S.running.network.interfaces.some(e => e.name === name);
+  const put = entry => { const i = net.interfaces.findIndex(e => e.name === entry.name); if (i >= 0) net.interfaces[i] = entry; else net.interfaces.push(entry); };
+  const number = (text, fallback) => (String(text).trim() === '' ? fallback : Number(text));
+
+  // A port or a VLAN: where its address comes from.
+  const editLink = (entry, link) => {
+    const isNew = !entry;
+    const vlan = entry ? entry.type === 'vlan' : !link;
+    const ports = net.interfaces.filter(e => e.type === 'ethernet').map(e => e.name);
+    const defaultGw = link ? ((st.routes.find(r => r.destination === '0.0.0.0/0' && r.interface === link.name && !link.dynamic) || {}).gateway || '') : '';
+    const start = entry ? { ...entry, zone: zoneOf(entry.name), mtu: entry.mtu || '' }
+      : vlan ? { name: '', parent: ports[0] || '', vlan: '', mode: 'static', addresses: [], gateway: '', default_route: false, metric: 0, mtu: '', zone: '', description: '' }
+        : { name: link.name, mode: link.dynamic ? 'dhcp' : 'static', addresses: link.dynamic ? [] : link.addresses, gateway: defaultGw,
+          default_route: !!link.dynamic, metric: 0, mtu: '', zone: zoneOf(link.name), description: '' };
+    openForm(isNew ? (vlan ? 'New VLAN' : 'Configure port ' + link.name) : 'Edit ' + entry.name, [
+      ...(vlan && isNew ? [
+        { key: 'parent', label: 'On port', type: 'select', options: ports },
+        { key: 'vlan', label: 'VLAN number (1-4094)', type: 'number' },
+        { key: 'name', label: 'Interface name', placeholder: 'empty = port.number, for example ' + (ports[0] || 'eth0') + '.20' },
+      ] : []),
+      { key: 'mode', label: 'Address', type: 'select', options: NET_MODES, wide: true },
+      { key: 'addresses', label: 'Fixed addresses, one per line, with the network size', type: 'lines', placeholder: '192.168.1.1/24' },
+      { key: 'gateway', label: 'Gateway to the internet (fixed address only)', placeholder: 'empty on office networks',
+        hint: 'Fill this in only on the interface that leads to the internet.' },
+      { key: 'default_route', label: 'Send internet traffic through this connection (automatic address only)', type: 'check', wide: true },
+      zoneField,
+      { key: 'description', label: 'Description' },
+      { key: 'metric', label: 'Priority among internet connections', type: 'number', hint: 'The lowest number is used first. Leave 0 with a single connection.' },
+      { key: 'mtu', label: 'Largest packet size (MTU)', type: 'number', placeholder: 'empty = leave as it is' },
+    ], start, v => {
+      const name = isNew && vlan ? (v.name || v.parent + '.' + v.vlan) : start.name;
+      if (isNew && vlan) {
+        if (!v.parent) return 'Configure the port first: a VLAN sits on a port this page manages.';
+        if (cfgOf(name) || st.interfaces.some(i => i.name === name)) return 'An interface called ' + name + ' already exists.';
+        if (name.length > 15) return 'The interface name is limited to 15 characters. Enter a shorter one.';
+      }
+      if (v.mode === 'static' && !v.addresses.length) return 'Enter at least one address, for example 192.168.1.1/24.';
+      put({ name, type: vlan ? 'vlan' : 'ethernet', enabled: true, parent: vlan ? (entry ? entry.parent : v.parent) : '',
+        vlan: vlan ? Number(entry ? entry.vlan : v.vlan) : 0, mode: v.mode, addresses: v.addresses, gateway: v.gateway,
+        default_route: v.default_route, metric: number(v.metric, 0), mtu: number(v.mtu, 0), username: '', description: v.description });
+      setZone(name, v.zone);
+    });
+  };
+
+  // An internet connection that signs in with a user name and password.
+  const editPppoe = entry => {
+    const parents = net.interfaces.filter(e => e.type !== 'pppoe').map(e => e.name);
+    const start = entry ? { ...entry, password: '', zone: zoneOf(entry.name), mtu: entry.mtu || '' }
+      : { name: 'internet', parent: parents[0] || '', username: '', password: '', default_route: true, metric: 0, mtu: '', zone: '', description: '' };
+    openForm(entry ? 'Edit ' + entry.name : 'New PPPoE connection', [
+      ...(entry ? [] : [{ key: 'name', label: 'Connection name', hint: 'Used as the interface name in zones.' },
+        { key: 'parent', label: 'On port or VLAN', type: 'select', options: parents }]),
+      { key: 'username', label: 'User name from your provider' },
+      { key: 'password', label: 'Password', type: 'password', placeholder: entry ? 'empty = keep the saved password' : '' },
+      { key: 'default_route', label: 'Send internet traffic through this connection', type: 'check', wide: true },
+      zoneField,
+      { key: 'description', label: 'Description' },
+      { key: 'metric', label: 'Priority among internet connections', type: 'number', hint: 'The lowest number is used first.' },
+      { key: 'mtu', label: 'Largest packet size (MTU)', type: 'number', placeholder: 'empty = 1492, the usual PPPoE size' },
+    ], start, v => {
+      const name = entry ? entry.name : v.name;
+      if (!entry) {
+        if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$/.test(name)) return 'The name can have up to 15 letters, digits, dots, dashes or underscores.';
+        if (cfgOf(name) || st.interfaces.some(i => i.name === name)) return 'An interface called ' + name + ' already exists.';
+        if (!v.parent) return 'Configure the port first: the connection runs over a port this page manages.';
+        if (!v.password) return 'Enter the password from your provider.';
+      }
+      if (!v.username) return 'Enter the user name from your provider.';
+      if (v.password) api('POST', 'network/password', { name, password: v.password }).catch(fail);
+      put({ name, type: 'pppoe', enabled: true, parent: entry ? entry.parent : v.parent, vlan: 0, mode: 'none', addresses: [], gateway: '',
+        default_route: v.default_route, metric: number(v.metric, 0), mtu: number(v.mtu, 0), username: v.username, description: v.description });
+      setZone(name, v.zone);
+    });
+  };
+
+  const release = entry => {
+    const users = net.interfaces.filter(e => e.parent === entry.name).map(e => e.name);
+    if (users.length) { toast('Remove ' + users.join(', ') + ' first: it runs over this interface.', true); return; }
+    const what = entry.type === 'ethernet'
+      ? 'Stop configuring ' + entry.name + ' here? The operating system takes it back; its current addresses stay until then.'
+      : 'Delete ' + entry.name + '?';
+    if (!confirm(what)) return;
+    net.interfaces = net.interfaces.filter(e => e.name !== entry.name);
+    S.cand.network = net;
+    if (entry.type !== 'ethernet') setZone(entry.name, '');
+    saveCand();
+  };
+
+  const describe = (entry, l) => {
+    if (!entry) return l.addresses && l.addresses.length ? l.addresses.join(', ') : h('span', { class: 'muted' }, 'none');
+    if (entry.type === 'pppoe') return l.lease ? l.lease.ip : h('span', { class: 'muted' }, 'from the provider');
+    if (entry.mode === 'dhcp') return l.lease ? l.lease.ip + '/' + l.lease.prefix + ' (automatic)' : h('span', { class: 'muted' }, 'automatic');
+    if (entry.mode === 'none') return h('span', { class: 'muted' }, 'none');
+    return entry.addresses.join(', ');
+  };
+  const state = (entry, l) => {
+    if (entry && !applied(entry.name)) return h('span', { class: 'badge info' }, 'Not applied yet');
+    if (l.error) return [h('span', { class: 'badge bad' }, 'Problem'), ' ', h('span', { class: 'error-text' }, l.error)];
+    if (l.present === false) return h('span', { class: 'badge bad' }, 'Missing');
+    if (entry && entry.type === 'pppoe') return h('span', { class: 'badge ' + (l.lease ? 'ok' : 'info') }, l.lease ? 'Connected' : 'Connecting');
+    if (entry && entry.mode === 'dhcp' && !l.lease) return h('span', { class: 'badge info' }, 'Waiting for an address');
+    return h('span', { class: 'badge ' + (l.carrier ? 'ok' : 'warn') }, l.carrier ? 'Up' : 'No link');
+  };
+
+  const shown = st.interfaces.filter(i => ['ethernet', 'vlan', 'pppoe'].includes(i.kind) || cfgOf(i.name));
+  for (const e of net.interfaces) if (!shown.some(i => i.name === e.name)) shown.push({ name: e.name, kind: e.type, present: false, addresses: [] });
+  const order = { ethernet: 0, vlan: 1, pppoe: 2 };
+  shown.sort((a, b) => (order[a.kind] ?? 3) - (order[b.kind] ?? 3) || a.name.localeCompare(b.name));
+  const hasPorts = net.interfaces.some(e => e.type === 'ethernet');
+
+  main.append(
+    pageHead('Interfaces', 'Addresses of the network ports, VLANs, and how the firewall connects to the internet.',
+      h('button', { class: 'btn', disabled: !hasPorts, title: hasPorts ? '' : 'Configure a port here first', onclick: () => editLink(null, null) }, 'Add VLAN'),
+      h('button', { class: 'btn', disabled: !hasPorts, title: hasPorts ? '' : 'Configure a port here first', onclick: () => editPppoe(null) }, 'Add PPPoE connection')),
+    h('div', { class: 'card' },
+      h('p', { class: 'muted' }, 'A change to the port you are connected through can cut you off. Apply on trial, which is the default: ' +
+        'if you cannot reach the firewall afterwards, the previous settings return by themselves.'),
+      st.tools.dhcp === false || st.tools.pppoe === false ? h('p', { class: 'error-text' },
+        'Not installed on this machine: ' + [st.tools.dhcp === false ? 'automatic addresses (package udhcpc)' : '', st.tools.pppoe === false ? 'PPPoE (package ppp)' : ''].filter(Boolean).join(', ') +
+        '. Run the installer again to add them.') : null),
+    h('div', { class: 'card' }, table(['Interface', 'Type', 'Zone', 'Address', 'State', 'Configured by', ''], shown.map(l => {
+      const entry = cfgOf(l.name);
+      return h('tr', {},
+        h('td', {}, h('b', {}, l.name), entry && entry.description ? h('div', { class: 'muted' }, entry.description) : (l.mac ? h('div', { class: 'muted mono' }, l.mac) : null)),
+        h('td', {}, (NET_KINDS[entry ? entry.type : l.kind] || l.kind) + (entry && entry.type === 'vlan' ? ' ' + entry.vlan + ' on ' + entry.parent : entry && entry.type === 'pppoe' ? ' on ' + entry.parent : '')),
+        h('td', {}, zoneOf(l.name) ? chips([zoneOf(l.name)]) : h('span', { class: 'muted' }, 'none')),
+        h('td', { class: 'mono' }, describe(entry, l)),
+        h('td', {}, state(entry, l)),
+        h('td', {}, entry ? h('span', { class: 'badge ok' }, 'Firewall') : h('span', { class: 'badge' }, st.os_manager || 'Operating system')),
+        entry ? rowActions(sbtn('Edit', () => (entry.type === 'pppoe' ? editPppoe(entry) : editLink(entry, l))),
+          sbtn(entry.type === 'ethernet' ? 'Hand back' : 'Delete', () => release(entry), 'danger'))
+          : rowActions(l.kind === 'ethernet' ? sbtn('Configure here', () => editLink(null, l)) : null));
+    }), 'No network ports were found on this machine.')),
+    st.dns && st.dns.length ? h('div', { class: 'card' }, h('h2', {}, 'DNS servers the firewall itself uses'),
+      h('p', { class: 'mono' }, st.dns.join(', ')),
+      h('p', { class: 'muted' }, 'Taken from the internet connection. Devices on your networks use the servers set under DNS & web filter.')) : null);
+};
+
+pages.routes = async main => {
+  const net = S.cand.network;
+  let st = emptyNet;
+  try { st = await api('GET', 'network?which=candidate'); } catch (e) { /* draft only */ }
+  const edit = r => openForm(r ? 'Edit route' : 'New route', [
+    { key: 'destination', label: 'Network to reach', placeholder: '10.20.0.0/16' },
+    { key: 'gateway', label: 'Through this gateway', placeholder: '192.168.1.254', hint: 'The router on one of your networks that leads there.' },
+    { key: 'interface', label: 'Interface', type: 'select', options: [{ value: '', label: '(automatic)' }, ...ifaceNames()] },
+    { key: 'metric', label: 'Metric', type: 'number', hint: 'Only matters with two routes to the same network; the lower number wins.' },
+    { key: 'description', label: 'Description', wide: true },
+    { key: 'enabled', label: 'Enabled', type: 'check' },
+  ], r ? { ...r } : { destination: '', gateway: '', interface: '', metric: 0, description: '', enabled: true }, v => {
+    if (!/^\d+\.\d+\.\d+\.\d+\/\d+$/.test(v.destination)) return 'Enter the network with its size, for example 10.20.0.0/16.';
+    if (!v.gateway && !v.interface) return 'Enter the gateway address.';
+    const item = { ...v, metric: Number(v.metric) || 0 };
+    const i = r ? net.routes.indexOf(r) : -1;
+    if (i >= 0) net.routes[i] = item; else net.routes.push(item);
+  });
+  const sourceName = r => (r.ours ? 'Firewall' : r.source === 'kernel' ? 'Connected network' : 'Operating system');
+  main.append(
+    pageHead('Routes', 'Networks that lie behind another router. The route to the internet comes from the internet-facing interface.',
+      h('button', { class: 'btn primary', onclick: () => edit(null) }, 'Add route')),
+    h('div', { class: 'card' }, table(['Network', 'Gateway', 'Interface', 'Metric', 'Description', 'Status', ''], net.routes.map(r => {
+      const problem = st.route_errors[r.destination + ' ' + r.metric];
+      return h('tr', { class: r.enabled ? '' : 'off' },
+        h('td', { class: 'mono' }, r.destination), h('td', { class: 'mono' }, r.gateway || '-'), h('td', { class: 'mono' }, r.interface || 'automatic'),
+        h('td', { class: 'num' }, r.metric), h('td', {}, r.description),
+        h('td', {}, !r.enabled ? onOff(false) : problem ? [h('span', { class: 'badge bad' }, 'Not in use'), ' ', h('span', { class: 'error-text' }, problem)] : onOff(true)),
+        rowActions(sbtn('Edit', () => edit(r)), sbtn('Delete', () => { if (confirm('Delete this route?')) { net.routes.splice(net.routes.indexOf(r), 1); saveCand(); } }, 'danger')));
+    }), 'No extra routes. You only need one when a network sits behind another router.')),
+    h('div', { class: 'card' }, h('h2', {}, 'Routes in use right now'),
+      table(['Network', 'Gateway', 'Interface', 'Metric', 'From'], st.routes.map(r => h('tr', {},
+        h('td', { class: 'mono' }, r.destination === '0.0.0.0/0' ? 'everything else (internet)' : r.destination),
+        h('td', { class: 'mono' }, r.gateway || 'directly connected'), h('td', { class: 'mono' }, r.interface),
+        h('td', { class: 'num' }, r.metric), h('td', {}, sourceName(r)))),
+      'The routing table could not be read.')));
 };
 
 pages.addresses = main => {
@@ -668,7 +869,7 @@ pages.dhcp = async main => {
   const list = S.cand.dhcp;
   let leases = [];
   try { leases = (await api('GET', 'dhcp/leases')).leases; } catch (e) {}
-  const ifaceOptions = [...new Set([...S.cand.zones.flatMap(z => z.interfaces), ...S.ifaces.map(i => i.name)])];
+  const ifaceOptions = [...new Set([...S.cand.zones.flatMap(z => z.interfaces), ...ifaceNames()])];
   const edit = d => openForm(d ? 'Edit DHCP scope' : 'New DHCP scope', [
     { key: 'interface', label: 'Interface', type: 'select', options: d ? [d.interface] : ifaceOptions.filter(i => !list.some(x => x.interface === i)) },
     { key: 'lease_hours', label: 'Lease time (hours)', type: 'number' },

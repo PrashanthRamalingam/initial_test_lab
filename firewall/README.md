@@ -12,11 +12,12 @@ interface.
 
 ![Access rules page](docs/access-rules.png)
 
-## What version 0.4 does
+## What version 0.5 does
 
 | Area | What you get |
 |---|---|
 | Quick setup | One form builds a standard office rule set: inside and outside zones, internet access, address hiding, DHCP, DNS, management locked to the office. |
+| Interfaces and routes | Set the addresses of the network ports, add VLANs, choose how the firewall reaches the internet (fixed address, automatic by DHCP, or PPPoE with a user name and password) and add routes to networks behind other routers, all from the web interface. A wrong address on the port you are connected through undoes itself. |
 | Zones and access rules | Ordered rules by zone, address and service; allow, deny or reject. Same-zone traffic is allowed, cross-zone traffic is denied unless a rule allows it. |
 | Users | Rules for people and groups. A person is recognised by a fixed address, a VPN user of the same name, or a sign-in page the firewall serves. The traffic log shows the user. |
 | Applications | Named internet services (28 ready-made, or your own) defined by their domains. Block one for everyone by name, or use it in a rule. |
@@ -41,10 +42,11 @@ interface.
 
 Not in this version: virus scanning of files, decrypting HTTPS (inspection
 sees the site name and certificate of an encrypted connection, not its
-contents), IPv6 rules (IPv6 is blocked), high availability, site-to-site VPN, bandwidth control, and
-configuring interface addresses and routes (set those with the operating
-system for now). [docs/COMPARISON.md](docs/COMPARISON.md) sets this against
-the big vendors feature by feature.
+contents), IPv6 rules (IPv6 is blocked), high availability, site-to-site
+VPN, bandwidth control, Wi-Fi, bridges and bonded ports, and automatic
+failover between two internet connections.
+[docs/COMPARISON.md](docs/COMPARISON.md) sets this against the big vendors
+feature by feature.
 
 ## Try the interface safely (any computer with Python 3.8+)
 
@@ -140,6 +142,35 @@ The previous version is kept; if the new one fails to start twice, the
 launcher puts the old one back. Never put the signing key in a repository or
 on a firewall: whoever holds it can update every firewall you sold.
 
+## Interfaces, VLANs and the internet connection
+
+![Interfaces page](docs/interfaces.png)
+
+**Network > Interfaces** lists every network port. A port stays with the
+operating system until you press **Configure here**; the form then starts
+from the port's current settings, so taking it over changes nothing by
+itself. From then on the firewall sets that port's addresses and the
+operating system's own network service (NetworkManager or systemd-networkd)
+is told to leave it alone. **Hand back** reverses this.
+
+- **Fixed address**: one or more addresses; on the internet-facing port also
+  the provider's gateway.
+- **Automatic (DHCP)**: the provider or an upstream router hands out the
+  address, the route to the internet and the DNS servers.
+- **PPPoE**: a connection that signs in with a user name and password, on a
+  port or on a VLAN of it. The password is stored apart from the
+  configuration: it is not in exports, in the history, or visible to
+  read-only accounts.
+- **VLAN**: a separate network on the same cable, put in a zone of its own.
+- **Network > Routes**: networks that sit behind another router.
+
+Changing the address of the port you are connected through can cut you off.
+Apply on trial (the default): if the confirmation does not arrive, the
+previous addresses come back by themselves. The firewall also puts back an
+address or route that something else removed, keeps the provider's address
+across its own restarts, and makes connections through a PPPoE line agree on
+smaller packets.
+
 ## Intrusion prevention
 
 ![Threat log page](docs/threat-log.png)
@@ -228,6 +259,28 @@ The update test runs an installed copy for real and checks that it installs
 a signed newer version and restarts into it, refuses forged or altered
 packages, and returns to the previous version when an update will not start.
 
+`tests.test_network` builds three more network stacks (office PC, firewall,
+provider) and sets the firewall's own network up through the web
+interface's API:
+
+    sudo python3 -m unittest tests.test_network
+
+- taking a port over as it is, adding and removing addresses, and an address
+  removed behind the firewall's back coming back
+- a mistyped address on the port the administrator is connected through,
+  applied on trial: the administrator is cut off and the old address returns
+- routes: reaching a network behind another router, a route with an
+  unreachable gateway reported instead of breaking the change, and routes
+  added by hand left alone
+- an internet connection by DHCP from a real DHCP server: address, route,
+  DNS servers, office traffic hidden behind the provider's address, the
+  address kept while the manager restarts, then a change to a fixed address
+- a VLAN: tagged traffic from a guest device passes under its own zone's
+  rule and not under the office's
+- PPPoE against a real PPPoE server: sign-in, traffic, the line dropping and
+  coming back, a refused user name reported in plain words
+- handing every port back
+
 Set `ZONEGATE_ROOT=/opt/zonegate` to run the integration test against an
 installed copy.
 
@@ -239,8 +292,18 @@ needed module (`nft_queue`), and the firewall refuses to apply with a clear
 message when it is missing; prove the real hand-off on your own machine
 with the self-test address above.
 
+The VLAN and PPPoE parts of the network test are skipped where the kernel
+lacks those features. PPPoE also needs the `ppp` and `pppoe` packages and
+`ZG_TEST_PPPOE=1`, because the test adds a throw-away account to
+`/etc/ppp/chap-secrets` (and removes it again). Both parts were run and pass
+on a stock Ubuntu 24.04 kernel (6.8) booted in an emulator. Set
+`ZG_TEST_SLOW=6` on a slow machine: every wait in the tests is multiplied by
+it.
+
 What the tests do not cover: real network cards and switches, performance
-under load, the systemd service on a booted machine, the operating system's
+under load, the hand-over of a port from NetworkManager or systemd-networkd
+(the files that tell them to keep off are checked, their reaction is not),
+the systemd service on a booted machine, the operating system's
 own update timers, and downloading from the internet (apart from one real
 list download checked by hand). Test those on your own hardware.
 
@@ -250,6 +313,7 @@ list download checked by hand). Test those on your own hardware.
     zonegate/compiler.py   configuration -> one atomic nftables ruleset
     zonegate/engine.py     draft/live, apply, trial apply, history
     zonegate/services.py   DHCP and DNS (dnsmasq) supervision
+    zonegate/netcfg.py     interfaces, VLANs, DHCP and PPPoE connections, routes
     zonegate/ips.py        intrusion prevention: signatures, the engine, threats
     zonegate/tail.py       following a log file another program writes
     zonegate/feeds.py      downloaded domain and address lists, list catalogue
@@ -270,7 +334,8 @@ list download checked by hand). Test those on your own hardware.
     tools/release.py       vendor tool: signing key and update packages
 
 The program itself uses only the Python standard library. It drives nftables,
-dnsmasq, WireGuard and Suricata, which the installer adds.
+iproute2, dnsmasq, WireGuard, Suricata, udhcpc and pppd, which the installer
+adds.
 
 ## Before selling it
 
@@ -287,8 +352,8 @@ dnsmasq, WireGuard and Suricata, which the installer adds.
 ## Roadmap to a complete product
 
 1. File and virus checks; threat alerts by email.
-2. Interface, VLAN, WAN (DHCP/PPPoE) and routing configuration from the web
-   interface, so no Linux knowledge is needed.
+2. An installable image (USB/ISO) with a first-start wizard, so no Linux
+   knowledge is needed at all.
 3. Reports and alerts by email; longer log history.
 4. Licence keys and an installable appliance image.
 5. Site-to-site VPN, dual-WAN failover, bandwidth control.

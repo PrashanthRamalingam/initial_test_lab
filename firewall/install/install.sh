@@ -19,6 +19,15 @@ if [ "${1:-}" = "--remove" ]; then
     if has_systemd; then systemctl disable --now zonegate 2>/dev/null || true; fi
     rm -f "$UNIT"
     [ -d "$APP" ] && (cd "$APP" && python3 -m zonegate flush) 2>/dev/null || true
+    # Give the network ports back to the operating system.
+    if [ -f /etc/NetworkManager/conf.d/90-firewall-manager.conf ]; then
+        rm -f /etc/NetworkManager/conf.d/90-firewall-manager.conf
+        if has_systemd; then systemctl reload NetworkManager 2>/dev/null || true; fi
+    fi
+    if [ -f /etc/systemd/network/05-firewall-manager.network ]; then
+        rm -f /etc/systemd/network/05-firewall-manager.network
+        if has_systemd; then networkctl reload 2>/dev/null || true; fi
+    fi
     rm -rf "$APP"
     echo "ZoneGate removed. Your configuration is still in $DATA; delete it by hand if you no longer need it."
     exit 0
@@ -44,6 +53,11 @@ if apt-get install -y -qq suricata >/dev/null 2>&1; then
 else
     echo "WARNING: could not install suricata; intrusion prevention will not be available."
 fi
+
+# Interfaces the firewall configures itself: a DHCP client for a provider
+# that hands out the address, and PPPoE for one that wants a user name.
+apt-get install -y -qq udhcpc >/dev/null 2>&1 || echo "WARNING: could not install udhcpc; automatic (DHCP) addresses on the firewall's own ports will not be available."
+apt-get install -y -qq ppp >/dev/null 2>&1 || echo "WARNING: could not install ppp; PPPoE internet connections will not be available."
 
 echo "Installing ZoneGate to $APP..."
 rm -rf "$APP.new"

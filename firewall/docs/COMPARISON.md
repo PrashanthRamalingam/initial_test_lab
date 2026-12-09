@@ -22,6 +22,7 @@ any of it to a customer.
 | "What would happen to this packet?" (Cisco packet tracer, FortiGate policy lookup) | Rule tester, including user and application. |
 | Review-then-activate with rollback (Cisco deploy, Check Point install policy and revisions) | Draft, apply, apply on trial with automatic rollback, saved history. |
 | Intrusion prevention with signature updates and a threat log | Suricata inline with the free Emerging Threats Open signatures, three protection levels, per-signature exceptions, own signatures, threat log. No HTTPS decryption, so encrypted attacks are seen only by site name and certificate. |
+| Interface, VLAN, WAN and static-route set-up in the web interface | Port addresses, VLANs, DHCP or PPPoE internet connection and static routes; a mistyped address on the management port rolls itself back. No dynamic routing (OSPF, BGP), no bonding or bridging. |
 | Health monitoring | System health card on the dashboard. |
 | Signed firmware with rollback | Signed updates, self-test, previous version restored on failure. |
 
@@ -34,7 +35,8 @@ any of it to a customer.
 | Decrypting and inspecting HTTPS | No. |
 | URL category databases | Domain lists only, no categories. |
 | Directory integration (Active Directory, LDAP, SAML) | No. Local users only. |
-| Site-to-site VPN, SD-WAN, dual-WAN failover | No. Remote-access VPN only. |
+| Site-to-site VPN, SD-WAN, dual-WAN failover | No. Remote-access VPN only. Two internet connections can be configured with different priorities, but nothing switches over when one stops working. |
+| Dynamic routing (OSPF, BGP) | No. Static routes only. |
 | Bandwidth control and QoS | No. |
 | IPv6 rules | IPv6 is blocked, not filtered. |
 | High availability pairs | No. |

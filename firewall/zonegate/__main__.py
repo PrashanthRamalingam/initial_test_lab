@@ -39,7 +39,7 @@ def cmd_run(args):
     store = FeedStore(args.data)
     signatures = RuleStore(args.data)
     services = (NoServices(args.data, signatures) if args.dry_run
-                else ServiceManager(args.data, store, signatures))
+                else ServiceManager(args.data, store, signatures, resolv=args.resolv_conf))
     portal_host, _, portal_port = args.portal_listen.rpartition(":")
     portal_host, portal_port = portal_host or "0.0.0.0", int(portal_port)
     identity = Identity(args.data, backend.add_element, backend.del_element)
@@ -142,6 +142,7 @@ def cmd_run(args):
         httpd.server_close()
         services.stop()
         services.ips.stop()
+        services.net.stop()
 
 
 def cmd_passwd(args):
@@ -177,7 +178,7 @@ def cmd_selftest(args):
     is only installed after its own self-test has passed."""
     import importlib
     for name in ("apps", "auth", "compiler", "ed25519", "engine", "feeds", "health", "identity", "ips", "matcher",
-                 "model", "nflog", "portal", "server", "services", "tail", "updater", "vendor", "vpn"):
+                 "model", "netcfg", "nflog", "portal", "server", "services", "tail", "updater", "vendor", "vpn"):
         importlib.import_module("zonegate." + name)
     here = os.path.dirname(os.path.abspath(__file__))
     for name in ("index.html", "app.js", "style.css", "portal.html", "portal.js"):
@@ -212,6 +213,8 @@ def main(argv=None):
                      help="how traffic reaches the inspection engine: 'kernel' adds the queue rule to the "
                           "firewall table (default); 'external' leaves that to a rule you add yourself, for "
                           "kernels whose nftables cannot queue")
+    run.add_argument("--resolv-conf", default="/etc/resolv.conf",
+                     help="file that receives the provider's DNS servers when systemd-resolved is not in use")
     run.add_argument("--dry-run", action="store_true", help="do not touch the kernel; try the interface safely")
     run.add_argument("--insecure-http", action="store_true", help="serve plain HTTP (testing only)")
     run.add_argument("--cert", help="TLS certificate file (PEM)")

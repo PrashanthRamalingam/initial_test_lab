@@ -242,9 +242,20 @@ class Engine:
             labels = {
                 "zones": "Zone", "addresses": "Address", "address_groups": "Address group",
                 "services": "Service", "security_rules": "Security rule", "nat_rules": "NAT rule",
+                "applications": "Application", "users": "User", "schedules": "Schedule",
             }
+            for key, label, ident in (("interfaces", "Interface", "name"), ("routes", "Route", "destination")):
+                a = {r[ident]: r for r in old["network"][key]}
+                b = {r[ident]: r for r in new["network"][key]}
+                for name in b:
+                    if name not in a:
+                        changes.append({"kind": "added", "what": label, "name": name})
+                    elif a[name] != b[name]:
+                        changes.append({"kind": "changed", "what": label, "name": name})
+                changes += [{"kind": "removed", "what": label, "name": n} for n in a if n not in b]
             for key, label in (("dhcp", "DHCP settings"), ("dns", "DNS settings"),
-                               ("blocklist", "IP blocklist"), ("vpn", "VPN settings")):
+                               ("blocklist", "IP blocklist"), ("vpn", "VPN settings"),
+                               ("ips", "Intrusion prevention"), ("identity", "User sign-in page")):
                 if old[key] != new[key]:
                     changes.append({"kind": "changed", "what": label, "name": ""})
             for key, label in labels.items():

@@ -14,7 +14,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from zonegate import feeds, ips, model, services, vpn  # noqa: E402
+from zonegate import feeds, ips, model, netcfg, services, vpn  # noqa: E402
 from zonegate.auth import Auth, hash_password, totp_code, totp_match, verify_password  # noqa: E402
 from zonegate.compiler import compile_ruleset  # noqa: E402
 from zonegate.engine import CommitError, DryRunBackend, Engine  # noqa: E402
@@ -468,6 +468,174 @@ def archive(files):
             info.size = len(text.encode())
             tar.addfile(info, io.BytesIO(text.encode()))
     return raw.getvalue()
+
+
+class NetworkTests(unittest.TestCase):
+    def net(self, interfaces, routes=(), zones=None):
+        cfg = sample()
+        cfg["network"] = {"interfaces": interfaces, "routes": list(routes)}
+        if zones:
+            cfg["zones"] = zones
+        cfg = model.normalize(cfg)
+        errors, warnings = model.validate(cfg)
+        return cfg, " | ".join(e["message"] for e in errors), " | ".join(w["message"] for w in warnings)
+
+    def test_settings_are_tidied(self):
+        cfg, errors, _ = self.net([
+            {"name": "out0", "mode": "dhcp", "addresses": ["1.2.3.4/24"], "gateway": "1.2.3.1"},
+            {"name": "in0", "addresses": "10.1.0.1/24", "default_route": True, "mtu": "1400"},
+            {"name": "internet", "type": "pppoe", "parent": "dmz0", "username": " me ", "mode": "dhcp"},
+            {"name": "dmz0", "mode": "none"},
+        ])
+        wan, lan, ppp, _ = cfg["network"]["interfaces"]
+        self.assertEqual((wan["addresses"], wan["gateway"], wan["default_route"]), ([], "", True),
+                         "settings of another mode are dropped")
+        self.assertEqual((lan["addresses"], lan["default_route"], lan["mtu"], lan["type"]), (["10.1.0.1/24"], False, 1400, "ethernet"))
+        self.assertEqual((ppp["mode"], ppp["username"], ppp["default_route"]), ("none", "me", True))
+        self.assertIn("same priority as the internet connection on 'out0'", errors, "two default routes need different metrics")
+        self.assertEqual(model.normalize({})["network"], {"interfaces": [], "routes": []})
+
+    def test_mistakes_are_refused(self):
+        _, errors, _ = self.net([
+            {"name": "in0", "addresses": ["10.1.0.1/24", "10.3.0.0/24", "banana", "10.4.0.1"]},
+            {"name": "out0", "addresses": ["10.1.0.200/24"], "gateway": "10.9.0.1"},
+            {"name": "dmz0", "addresses": ["10.2.0.1/24"], "gateway": "10.2.0.1", "mtu": 100, "metric": 5},
+            {"name": "in0.9", "type": "vlan", "parent": "in0", "vlan": 9, "mode": "none"},
+            {"name": "in0.9b", "type": "vlan", "parent": "in0", "vlan": 9, "mode": "none"},
+            {"name": "v5000", "type": "vlan", "parent": "ghost", "vlan": 5000, "mode": "none"},
+            {"name": "ppp-a", "type": "pppoe", "parent": "ppp-b", "username": "x"},
+            {"name": "ppp-b", "type": "pppoe", "parent": "in0.9", "username": "", "metric": 7},
+            {"name": "in0", "mode": "none"},
+            {"name": "way-too-long-a-name", "mode": "none"},
+            {"name": "odd", "type": "bridge"},
+            {"name": "empty", "mode": "static"},
+        ])
+        for expected in ("10.3.0.0/24 is the network or broadcast address", "must look like 192.168.1.1/24: banana",
+                         "must look like 192.168.1.1/24: 10.4.0.1", "overlaps the network on interface 'in0'",
+                         "gateway 10.9.0.1 is not inside", "cannot be the interface's own address",
+                         "between 576 and 9000", "VLAN 9 is already defined on port 'in0'", "between 1 and 4094",
+                         "its port must be one of the interfaces configured", "needs the user name", "listed twice",
+                         "name must be 1-15", "type must be ethernet, vlan or pppoe", "a fixed address is needed"):
+            self.assertIn(expected, errors)
+
+        _, errors, warnings = self.net(
+            [{"name": "in0", "addresses": ["10.1.0.1/24"]}, {"name": "in0.20", "type": "vlan", "parent": "in0", "vlan": 20,
+                                                             "addresses": ["10.20.0.1/24"]},
+             {"name": "out0", "mode": "none"}, {"name": "internet", "type": "pppoe", "parent": "out0", "username": "me"}],
+            [{"destination": "10.50.0.0/16", "gateway": "10.1.0.254"}, {"destination": "10.60.0.0/16", "gateway": "172.16.0.1"}])
+        self.assertEqual(errors, "")
+        for expected in ("is not in a zone", "put 'internet' in the zone instead", "172.16.0.1 is not on a network"):
+            self.assertIn(expected, warnings)
+        self.assertNotIn("10.1.0.254", warnings)
+
+        _, errors, _ = self.net([], [
+            {"destination": "0.0.0.0/0", "gateway": "10.1.0.254"}, {"destination": "nonsense", "gateway": "10.1.0.254"},
+            {"destination": "10.50.0.0/16", "gateway": "10.50.0.1"}, {"destination": "10.70.0.0/16"},
+            {"destination": "10.80.0.0/16", "gateway": "10.1.0.254"}, {"destination": "10.80.0.9/16", "gateway": "10.1.0.253"},
+            {"destination": "10.90.0.0/16", "gateway": "x"}])
+        for expected in ("default route is set with the gateway of the internet-facing interface", "must be a network like",
+                         "cannot be inside the network it leads to", "needs a gateway address", "listed twice",
+                         "gateway must be an address"):
+            self.assertIn(expected, errors)
+
+    def test_what_a_provider_says_is_not_trusted(self):
+        good = netcfg.parse_event("bound|wan0|198.51.100.7|24|198.51.100.1 198.51.100.2|9.9.9.9 1.1.1.1||")
+        self.assertEqual((good["ip"], good["prefix"], good["router"], good["dns"], good["lease"]),
+                         ("198.51.100.7", 24, ["198.51.100.1"], ["9.9.9.9", "1.1.1.1"], 0))
+        self.assertEqual(netcfg.parse_event("renew|wan0|198.51.100.7|24|198.51.100.1|9.9.9.9|5|")["lease"], 60,
+                         "an absurdly short lease is stretched")
+        up = netcfg.parse_event("up|internet|100.64.0.10|||100.64.0.53 ||100.64.0.1")
+        self.assertEqual((up["ip"], up["peer"], up["dns"]), ("100.64.0.10", "100.64.0.1", ["100.64.0.53"]))
+        self.assertEqual(netcfg.parse_event("deconfig|wan0||||||")["event"], "deconfig")
+        for bad in ("", "bound|wan0", "bound|wan0|not-an-ip|24||||", "bound|wan0|1.2.3.4|99||||", "bound|wan0|1.2.3.4|||||",
+                    "bound|wan0|1.2.3.4|24|$(reboot)|||", "bound|wan0|1.2.3.4|24||8.8.8.8; rm -rf /||", "explode|wan0|1.2.3.4|24||||",
+                    "bound||1.2.3.4|24||||", "up|internet||||||", "bound|wan0|1.2.3.4|24|||abc|", "a|b|c|d|e|f|g|h|i"):
+            self.assertIsNone(netcfg.parse_event(bad), bad)
+
+    def test_routes_follow_the_connections(self):
+        cfg, errors, _ = self.net(
+            [{"name": "in0", "addresses": ["10.1.0.1/24"]}, {"name": "out0", "mode": "dhcp", "metric": 10},
+             {"name": "dmz0", "mode": "none"}, {"name": "internet", "type": "pppoe", "parent": "dmz0", "username": "me"},
+             {"name": "spare", "addresses": ["192.0.2.2/30"], "gateway": "192.0.2.1", "metric": 20, "enabled": False}],
+            [{"destination": "10.50.0.9/16", "gateway": "10.1.0.254", "metric": 3}, {"destination": "10.60.0.0/16",
+                                                                                     "gateway": "10.1.0.254", "enabled": False}])
+        self.assertEqual(errors, "")
+        self.assertEqual(netcfg.wanted_routes(cfg, {}),
+                         [{"destination": "10.50.0.0/16", "gateway": "10.1.0.254", "interface": "", "metric": 3}],
+                         "no default route until a provider has answered")
+        leases = {"out0": {"ip": "198.51.100.7", "prefix": 24, "router": "198.51.100.1"}, "internet": {"ip": "100.64.0.10"}}
+        routes = netcfg.wanted_routes(cfg, leases)
+        self.assertIn({"destination": "0.0.0.0/0", "gateway": "198.51.100.1", "interface": "out0", "metric": 10}, routes)
+        self.assertIn({"destination": "0.0.0.0/0", "gateway": "", "interface": "internet", "metric": 0}, routes)
+        self.assertEqual(len(routes), 3, "a switched-off interface and a switched-off route add nothing")
+        self.assertEqual([e["name"] for e in netcfg.entries(cfg)], ["in0", "out0", "dmz0", "internet"],
+                         "ports are set up before what runs over them")
+
+    def test_client_commands(self):
+        args = netcfg.dhcp_args(["udhcpc"], "wan0", "/x/report.sh", "fw1", "198.51.100.7")
+        self.assertEqual(args[:5], ["udhcpc", "-f", "-i", "wan0", "-s"])
+        self.assertIn("hostname:fw1", args)
+        self.assertEqual(args[-2:], ["-r", "198.51.100.7"])
+        self.assertNotIn("-R", args, "the lease is not given up when the client stops")
+        entry = {"name": "internet", "parent": "wan0", "username": 'me"@isp', "mtu": 0}
+        text = netcfg.pppd_options(entry, 'pa"ss\\word', "pppoe.so", "/x/ppp-up", "/x/ppp-down")
+        self.assertIn('user "me\\"@isp"', text)
+        self.assertIn('password "pa\\"ss\\\\word"', text)
+        for line in ("plugin pppoe.so", "nic-wan0", "ifname internet", "mtu 1492", "persist", "nodefaultroute", "usepeerdns",
+                     "noauth", "ip-up-script /x/ppp-up", "ip-down-script /x/ppp-down"):
+            self.assertIn(line + "\n", text)
+        self.assertIn("mtu 1400", netcfg.pppd_options(dict(entry, mtu=1400), "x", "pppoe.so", "/u", "/d"))
+        self.assertIn('printf', netcfg.REPORT)
+        self.assertNotIn("eval", netcfg.REPORT)
+
+    def test_operating_system_is_told_to_keep_off(self):
+        files = netcfg.claim_files({"wan0", "lan0.20", "lan0"})
+        self.assertIn("unmanaged-devices+=interface-name:lan0;interface-name:lan0.20;interface-name:wan0\n", files[netcfg.NM_FILE])
+        self.assertIn("[Match]\nName=lan0 lan0.20 wan0\n\n[Link]\nUnmanaged=yes\n", files[netcfg.NETWORKD_FILE])
+        self.assertEqual(netcfg.claim_files(set()), {netcfg.NM_FILE: None, netcfg.NETWORKD_FILE: None})
+
+        base = tempfile.mkdtemp()
+        try:
+            net = netcfg.Network(base, etc=os.path.join(base, "etc"), resolv=os.path.join(base, "resolv.conf"))
+            net._claim({"wan0"})
+            self.assertFalse(os.path.exists(os.path.join(base, "etc", netcfg.NM_FILE)),
+                             "nothing is written for a network service that does not run this machine")
+            path = os.path.join(base, "etc", netcfg.NETWORKD_FILE)
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w") as fh:
+                fh.write("stale")
+            net._claim({"wan0"})
+            with open(path) as fh:
+                self.assertIn("Name=wan0", fh.read())
+            net._claim(set())
+            self.assertFalse(os.path.exists(path), "handing every port back removes the file")
+            # Passwords live apart from the configuration, readable by root only.
+            net.set_secret("internet", "s3cret")
+            self.assertTrue(net.has_secret("internet"))
+            self.assertEqual(os.stat(os.path.join(base, "network", "secrets.json")).st_mode & 0o777, 0o600)
+            net.set_secret("internet", "")
+            self.assertFalse(net.has_secret("internet"))
+            # Nothing configured, now or before: the machine is left alone.
+            net.apply(model.normalize(sample()))
+            self.assertIsNone(net.thread)
+        finally:
+            shutil.rmtree(base, True)
+
+    def test_small_packets_and_dry_run(self):
+        plain = compile_ruleset(model.normalize(sample()))[0]
+        self.assertNotIn("sys:fit-packet-size", plain)
+        for extra in ({"name": "internet", "type": "pppoe", "parent": "out0", "username": "me"},
+                      {"name": "dmz0", "addresses": ["10.2.0.1/24"], "mtu": 1400}):
+            cfg, errors, _ = self.net([{"name": "out0", "mode": "none"}, extra])
+            self.assertEqual(errors, "")
+            text = compile_ruleset(cfg)[0]
+            self.assertIn("tcp flags syn / syn,rst tcp option maxseg size set rt mtu", text)
+            forward = text[text.index("hook forward priority filter"):]
+            self.assertLess(forward.index("sys:fit-packet-size"), forward.index("ct state established,related accept"),
+                            "answers to connection requests are adjusted too")
+        status = netcfg.NoNetwork().status(cfg)
+        row = next(i for i in status["interfaces"] if i["name"] == "dmz0")
+        self.assertEqual((row["managed"], row["zone"]), (True, "dmz"))
 
 
 class IpsTests(unittest.TestCase):
@@ -972,6 +1140,32 @@ class ApiTests(unittest.TestCase):
         status, data, _ = self.call("POST", "/api/ips/update", {}, cookie=cookie, csrf=csrf)
         self.assertEqual(status, 400, "nothing to download while it is switched off")
 
+    def test_network_routes(self):
+        self.assertEqual(self.call("GET", "/api/network")[0], 401)
+        cookie, csrf = self.login()
+        status, data, _ = self.call("GET", "/api/network", cookie=cookie)
+        self.assertEqual(status, 200)
+        for key in ("interfaces", "routes", "route_errors", "dns", "os_manager", "tools"):
+            self.assertIn(key, data)
+        for body in ({"name": "internet", "password": ""}, {"name": "bad name!", "password": "x"},
+                     {"name": "internet", "password": "line\nbreak"}):
+            self.assertEqual(self.call("POST", "/api/network/password", body, cookie, csrf)[0], 400, body)
+        self.assertEqual(self.call("POST", "/api/network/password", {"name": "internet", "password": "s3cret"}, cookie, csrf)[0], 200)
+        cfg = sample()
+        cfg["network"] = {"interfaces": [{"name": "out0", "type": "ethernet", "mode": "none"},
+                                         {"name": "internet", "type": "pppoe", "parent": "out0", "username": "me"}]}
+        status, data, _ = self.call("PUT", "/api/config/candidate", cfg, cookie, csrf)
+        self.assertEqual((status, data["errors"]), (200, []))
+        self.assertNotIn("s3cret", json.dumps(data))
+        names = [i["name"] for i in self.call("GET", "/api/interfaces", cookie=cookie)[1]["interfaces"]]
+        self.assertIn("internet", names, "an interface the draft will create can be put in a zone")
+        row = next(i for i in self.call("GET", "/api/network?which=candidate", cookie=cookie)[1]["interfaces"]
+                   if i["name"] == "internet")
+        self.assertEqual((row["kind"], row["managed"], row["has_password"], row["present"]), ("pppoe", True, True, False))
+        changes = self.call("GET", "/api/diff", cookie=cookie)[1]["changes"]
+        self.assertIn({"kind": "added", "what": "Interface", "name": "internet"}, changes)
+        self.assertEqual(self.call("POST", "/api/revert", {}, cookie, csrf)[0], 200)
+
     def test_csrf_required_for_writes(self):
         cookie, csrf = self.login()
         self.assertEqual(self.call("POST", "/api/revert", {}, cookie)[0], 403)
@@ -1008,6 +1202,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/config", cookie=vcookie)[0], 200)
         for method, path, body in (("PUT", "/api/config/candidate", sample()), ("POST", "/api/commit", {}),
                                    ("POST", "/api/revert", {}), ("POST", "/api/vpn/users", {"name": "x"}),
+                                   ("POST", "/api/network/password", {"name": "internet", "password": "x"}),
                                    ("POST", "/api/feeds/upload", {"kind": "domains", "name": "x", "text": "a.example"}),
                                    ("POST", "/api/admins", {"name": "evil", "password": "evil-password", "role": "admin"}),
                                    ("POST", "/api/admins/delete", {"name": "admin"})):

@@ -57,8 +57,9 @@ except OSError:
 """
 
 API = r"""
-import json, sys, urllib.request, urllib.error, http.cookiejar
+import json, os, sys, urllib.request, urllib.error, http.cookiejar
 base, steps = sys.argv[1], json.loads(sys.argv[2])
+patience = 3 * float(os.environ.get("ZG_TEST_SLOW", "1"))  # raise ZG_TEST_SLOW on a slow machine
 jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 csrf, out = "", []
@@ -66,7 +67,7 @@ for method, path, body in steps:
     req = urllib.request.Request(base + path, method=method, data=json.dumps(body).encode() if body is not None else None)
     req.add_header("X-ZG-CSRF", csrf)
     try:
-        with opener.open(req, timeout=3) as res: data = json.loads(res.read() or b"{}"); code = res.status
+        with opener.open(req, timeout=patience) as res: data = json.loads(res.read() or b"{}"); code = res.status
     except urllib.error.HTTPError as e: data = json.loads(e.read() or b"{}"); code = e.code
     except OSError as e: data = {"error": str(e)}; code = 0
     if path == "/api/login" and code == 200: csrf = data["csrf"]

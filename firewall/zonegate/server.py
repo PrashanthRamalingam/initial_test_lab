@@ -360,7 +360,28 @@ def make_handler(engine, auth, traffic, secure, updater=None, threats=None):
                 errors, _ = model.validate(engine.running)
                 return {"text": "" if errors else engine.compile(engine.running)[0]}
             if key == ("GET", "interfaces"):
-                return {"interfaces": system_interfaces()}
+                # Interfaces that exist, plus those the draft is about to create.
+                rows = system_interfaces()
+                have = {r["name"] for r in rows}
+                rows += [{"name": e["name"], "state": "", "addresses": []}
+                         for e in engine.candidate["network"]["interfaces"] if e["name"] not in have]
+                return {"interfaces": rows}
+            if key == ("GET", "network"):
+                which = engine.running if (query.get("which") or ["running"])[0] == "running" else engine.candidate
+                return engine.services.net.status(which)
+            if key == ("POST", "network/password"):
+                # A provider password is kept apart from the configuration, so
+                # it never shows up in exports, history or to read-only users.
+                data = self._body()
+                name = str(data.get("name", "")).strip()
+                password = str(data.get("password", ""))
+                if not model.IFACE_RE.match(name):
+                    raise ApiError(400, "unknown connection")
+                if not password or len(password) > 128 or any(ord(c) < 32 for c in password):
+                    raise ApiError(400, "enter the password from your provider (up to 128 characters)")
+                engine.services.net.set_secret(name, password)
+                engine.audit(user, "connection-password-set", name)
+                return {"saved": True}
             if key == ("GET", "vpn/status"):
                 wg = engine.services.wg
                 return {
